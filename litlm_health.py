@@ -47,6 +47,7 @@ PROVIDER_KEY_ENVS = {
     "albert/": "ALBERT_API_KEY",
     "nvidia_nim/": "NVIDIA_API_KEY",
     "inferx/": "INFERX_API_KEY",
+    "vercel/": "AI_GATEWAY_API_KEY",
 }
 
 AA_URL = "https://artificialanalysis.ai/api/v2/language/models/free"
@@ -183,6 +184,37 @@ def stats(since_s=24 * 3600):
     return sorted(out, key=lambda row: (-row["ok_rate"], row["p50_latency_s"] or 1e9))
 
 
+# --- agent checks (tool calling) ---
+def _checks_path():
+    return _cache_dir() / "agent_checks.json"
+
+
+def record_check(route, result):
+    """Remember the latest agent check of a route (see litlm.probe(agent=True))."""
+    path = _checks_path()
+    try:
+        checks = json.loads(path.read_text()) if path.exists() else {}
+    except (OSError, ValueError):
+        checks = {}
+    checks[route] = {**result, "t": round(time.time(), 3)}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(checks, indent=1))
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def agent_check(route, max_age_s=6 * 3600):
+    """Latest agent check of `route` if younger than `max_age_s`, else None."""
+    try:
+        rec = json.loads(_checks_path().read_text()).get(route)
+    except (OSError, ValueError):
+        return None
+    return rec if rec and time.time() - rec.get("t", 0) < max_age_s else None
+
+
 # --- Artificial Analysis ranking ---
 def aa_models(refresh=False):
     """AA free-API model list, cached for a day; [] without a key or network."""
@@ -215,7 +247,7 @@ def aa_models(refresh=False):
     return models
 
 
-_NOISE = re.compile(r"-(fp8|fp4|int4|int8|autoround|awq|instruct|it|preview|chat|\d{4})$")
+_NOISE = re.compile(r"-(fp8|fp4|int4|int8|autoround|awq|instruct|it|preview|chat|free|\d{4})$")
 
 
 def _norm(model_id):

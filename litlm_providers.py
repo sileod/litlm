@@ -94,9 +94,19 @@ def _fetch_inferx_models(api_base, api_key):
         return cached[1] if cached else []
 
 
+def _fetch_vercel_free_models():
+    """Vercel AI Gateway language models priced $0 (served only once the account has a card on file)."""
+    try:
+        r = requests.get("https://ai-gateway.vercel.sh/v1/models", timeout=2)
+        return [m["id"] for m in r.json().get("data", []) if m.get("type") == "language"
+                and all(str((m.get("pricing") or {}).get(k, "1")) in ("0", "0.0") for k in ("input", "output"))]
+    except Exception:
+        return []
+
+
 # --- name helpers ---
 def _strip_prefix(model):
-    for prefix in ("openrouter/", "nvidia_nim/", "albert/", "inferx/"):
+    for prefix in ("openrouter/", "nvidia_nim/", "albert/", "inferx/", "vercel/"):
         if model.startswith(prefix):
             return model[len(prefix):]
     return model
@@ -167,7 +177,7 @@ def _litellm_model(m):
         return m[len("direct/"):]
     # albert/<id> and inferx/<id> are OpenAI-compatible endpoints; litellm reaches them via its
     # openai/ handler + api_base.
-    for prefix in ("albert/", "inferx/"):
+    for prefix in ("albert/", "inferx/", "vercel/"):
         if m.startswith(prefix):
             return f"openai/{m[len(prefix):]}"
     return m
@@ -180,8 +190,9 @@ def _free_catalogue():
         os.environ.get("NVIDIA_NIM_API_BASE", "https://integrate.api.nvidia.com/v1"),
         os.environ.get("NVIDIA_NIM_API_KEY") or os.environ.get("NVIDIA_API_KEY"))
     inferx = _fetch_inferx_models(os.environ.get("INFERX_API_BASE", INFERX_API_BASE), os.environ.get("INFERX_API_KEY"))
+    vercel = _fetch_vercel_free_models() if os.environ.get("AI_GATEWAY_API_KEY") else []
     return ([f"albert/{m}" for m in albert] + [f"nvidia_nim/{m}" for m in nvidia]
-            + [f"inferx/{m}" for m in inferx])
+            + [f"inferx/{m}" for m in inferx] + [f"vercel/{m}" for m in vercel])
 
 
 def _besteffort_models(model, healthy=True):
@@ -209,7 +220,7 @@ def _fallback_models(model):
         return [model]
     if model.startswith("nvidia_nim/"):
         return [f"nvidia_nim/{_nvidia_slug(_strip_prefix(model))}"]
-    if model.startswith(("albert/", "inferx/")):
+    if model.startswith(("albert/", "inferx/", "vercel/")):
         return [model]
     if model == "besteffort" or model.startswith("besteffort/"):
         return _besteffort_models(model)

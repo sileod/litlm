@@ -154,3 +154,56 @@ def test_probe_reports_each_route():
     assert rows["inferx/bad"]["kind"] == "quota"
     stats = {s["route"]: s for s in litlm.health()}
     assert stats["inferx/bad"]["last"] == "quota" and stats["inferx/bad"]["cooldown_s"] > 0
+
+
+def test_vercel_route_uses_ai_gateway():
+    assert _fallback_models("vercel/deepseek/deepseek-v4-flash") == ["vercel/deepseek/deepseek-v4-flash"]
+    assert _litellm_model("vercel/deepseek/deepseek-v4-flash") == "openai/deepseek/deepseek-v4-flash"
+    with patch.dict("os.environ", {"AI_GATEWAY_API_KEY": "v"}, clear=True):
+        kw = litlm._with_provider_env("vercel/deepseek/deepseek-v4-flash", {})
+    assert kw["api_key"] == "v" and kw["api_base"] == "https://ai-gateway.vercel.sh/v1"
+
+
+def _tool_response(name, arguments):
+    call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=name, arguments=arguments))
+    msg = SimpleNamespace(content="", reasoning_content=None, tool_calls=[call])
+    return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="tool_calls")], usage={}, _hidden_params={})
+
+
+def test_agent_probe_requires_tool_call_and_round_trip_and_caches_result():
+    async def fake(**kw):
+        model, msgs = kw["model"], kw["messages"]
+        if msgs[-1]["role"] == "tool":
+            return _response("It is PAPAYA-42." if model == "openai/good" else "I don't know.")
+        if model == "openai/notools":
+            return _response("Sure, here is the file.")
+        return _tool_response("read_file", '{"path": "notes.txt"}')
+
+    env = {"ALBERT_API_KEY": "a"}
+    with patch.dict("os.environ", env, clear=True), patch("litlm.acompletion", side_effect=fake):
+        rows = {r["route"]: r for r in litlm.probe(["albert/good", "albert/notools", "albert/forgets"], agent=True)}
+    assert rows["albert/good"]["ok"]
+    assert not rows["albert/notools"]["ok"] and not rows["albert/notools"]["tool_call"]
+    assert rows["albert/forgets"]["tool_call"] and not rows["albert/forgets"]["round_trip"]
+    assert litlm_health.agent_check("albert/good")["ok"]
+    assert litlm_health.agent_check("albert/forgets", max_age_s=0) is None
+
+
+def test_tools_default_to_auto_and_nim_tools_use_openai_handler():
+    seen = {}
+
+    async def fake(**kw):
+        seen.update(kw)
+        return _response("ok")
+
+    with patch.dict("os.environ", {"NVIDIA_API_KEY": "n"}, clear=True), patch("litlm.acompletion", side_effect=fake):
+        litlm.complete("hi", model="nvidia_nim/z-ai/glm-5.3", tools=[litlm._AGENT_TOOL])
+    assert seen["model"] == "openai/z-ai/glm-5.3" and seen["tool_choice"] == "auto"
+    assert seen["api_base"] == "https://integrate.api.nvidia.com/v1"
+
+
+def test_free_suffix_is_matched_and_vercel_keys_are_known():
+    assert aa_score("vercel/nvidia/nemotron-3.5-ultra-550b-a55b-free", [
+        {"slug": "nvidia-nemotron-3-5-ultra-550b-a55b", "evaluations": {"artificial_analysis_intelligence_index": 30}}]) == 30
+    with patch.dict("os.environ", {"AI_GATEWAY_API_KEY": "v"}, clear=True):
+        assert litlm_health.key_envs("vercel/x/y") == ["AI_GATEWAY_API_KEY"]

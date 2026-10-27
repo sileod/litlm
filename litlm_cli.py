@@ -173,6 +173,8 @@ def _parser():
     parser.add_argument("--probe", metavar="TARGETS", nargs="?", const="besteffort",
                         help="send one tiny request per route (besteffort, albert, nim, inferx, or exact routes; "
                         "comma-separated), log the outcomes and exit")
+    parser.add_argument("--agent", action="store_true",
+                        help="with --probe: run a two-step tool-calling check instead of a plain answer")
     parser.add_argument("--health", action="store_true",
                         help="print per-route success rate, latency and cooldown from the health log and exit")
     parser.add_argument("--caching", action="store_true")
@@ -310,7 +312,7 @@ def main(argv=None):
             print(f"{name}: {'set' if present else 'missing'}")
         return 0 if any(status.values()) else 1
     if args.probe:
-        rows = probe(args.probe)
+        rows = probe(args.probe, agent=args.agent, timeout=30 if args.agent else 45)
         for row in sorted(rows, key=lambda r: (not r["ok"], r["latency_s"])):
             status = "ok " if row["ok"] else row.get("kind", "error")
             print(f"{status:10s} {row['latency_s']:7.2f}s  {row['route']}  {row.get('error', '')}".rstrip())

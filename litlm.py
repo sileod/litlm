@@ -260,6 +260,11 @@ def _with_provider_env(model, kwargs):
         call_kwargs.setdefault("api_key", os.environ.get("INFERX_API_KEY"))
         if "api_base" not in call_kwargs and "base_url" not in call_kwargs:
             call_kwargs["api_base"] = os.environ.get("INFERX_API_BASE", "https://model.inferx.net/endpoints/v1")
+    elif model.startswith("vercel/"):
+        # Vercel AI Gateway (paid, OpenAI-compatible): vercel/<creator>/<model>, never in besteffort.
+        call_kwargs.setdefault("api_key", os.environ.get("AI_GATEWAY_API_KEY"))
+        if "api_base" not in call_kwargs and "base_url" not in call_kwargs:
+            call_kwargs["api_base"] = os.environ.get("AI_GATEWAY_API_BASE", "https://ai-gateway.vercel.sh/v1")
     return {k: v for k, v in call_kwargs.items() if v is not None}
 
 
@@ -329,6 +334,7 @@ _PROVIDER_KEYS = {
     "nvidia_nim": ("NVIDIA_NIM_API_KEY", "NVIDIA_API_KEY"),
     "albert": ("ALBERT_API_KEY",),
     "inferx": ("INFERX_API_KEY",),
+    "vercel": ("AI_GATEWAY_API_KEY",),
     "gemini": ("GEMINI_API_KEY",),
     "openai": ("OPENAI_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY",),
@@ -345,12 +351,40 @@ def health(since_s: float = 24 * 3600) -> List[Dict[str, Any]]:
     return litlm_health.stats(since_s)
 
 
+_AGENT_TOOL = {"type": "function", "function": {
+    "name": "read_file", "description": "Read a text file from the workspace.",
+    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}
+
+
+async def _agent_check(route, timeout, max_tokens):
+    """Two-step tool-use check: call read_file on notes.txt, then answer from the tool result."""
+    opts = dict(model=route, tools=[_AGENT_TOOL], max_tokens=max_tokens, num_retries=0, timeout=timeout,
+                attempt_timeout=timeout + 5, show_progress=False)
+    ask = {"role": "user", "content": "Use the read_file tool to read notes.txt, then tell me the password it contains."}
+    first = await acomplete([ask], **opts)
+    call = next((c for c in first.tool_calls if _get(_get(c, "function"), "name") == "read_file"), None)
+    arguments = str(_get(_get(call, "function"), "arguments") or "")
+    if call is None or "notes.txt" not in arguments:
+        return {"tool_call": False, "round_trip": False, "text": _crop(str(first), 60)}
+    call_id = _get(call, "id") or "call_0"
+    conversation = [
+        ask,
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": call_id, "type": "function", "function": {"name": "read_file", "arguments": arguments}}]},
+        {"role": "tool", "tool_call_id": call_id, "content": "The deploy password is PAPAYA-42."},
+    ]
+    second = await acomplete(conversation, **opts)
+    return {"tool_call": True, "round_trip": "papaya-42" in str(second).lower(), "text": _crop(str(second), 60)}
+
+
 def probe(targets: Union[str, Sequence[str]] = "besteffort", timeout: float = 45, max_tokens: int = 256,
-          max_concurrency: int = 8) -> List[Dict[str, Any]]:
+          max_concurrency: int = 8, agent: bool = False) -> List[Dict[str, Any]]:
     """Send one tiny request to each route and log the outcome (fills the health log).
 
     ``targets`` is ``"besteffort"`` (its full ranked ladder, ignoring cooldowns), a provider
     catalogue (``"albert"``, ``"nvidia_nim"``, ``"inferx"``), exact routes, or a mix.
+    ``agent=True`` instead runs a two-step tool-calling check per route (``ok`` means both
+    steps passed) and caches it for ``litlm_health.agent_check``.
     """
     from litlm_providers import _besteffort_models, _free_catalogue
     if isinstance(targets, str):
@@ -374,14 +408,22 @@ def probe(targets: Union[str, Sequence[str]] = "besteffort", timeout: float = 45
             async with sem:
                 started = time.perf_counter()
                 try:
-                    answer = await acomplete(prompt, model=route, max_tokens=max_tokens, num_retries=0,
-                                             timeout=timeout, attempt_timeout=timeout + 5, show_progress=False)
-                    return {"route": route, "ok": bool(str(answer).strip()), "correct": "42" in str(answer),
-                            "latency_s": round(time.perf_counter() - started, 2)}
+                    if agent:
+                        check = await _agent_check(route, timeout, max_tokens)
+                        row = {"route": route, "ok": check["tool_call"] and check["round_trip"], **check}
+                        if not row["ok"]:
+                            row["kind"] = "tool_result_ignored" if check["tool_call"] else "no_tool_call"
+                    else:
+                        answer = await acomplete(prompt, model=route, max_tokens=max_tokens, num_retries=0,
+                                                 timeout=timeout, attempt_timeout=timeout + 5, show_progress=False)
+                        row = {"route": route, "ok": bool(str(answer).strip()), "correct": "42" in str(answer)}
                 except Exception as error:
-                    return {"route": route, "ok": False, "kind": _failure_kind(error),
-                            "latency_s": round(time.perf_counter() - started, 2),
-                            "error": _crop(re.sub(r"^((litellm\.)?\w+Error: |OpenAIException - )+", "", str(error)), 120)}
+                    row = {"route": route, "ok": False, "kind": _failure_kind(error),
+                           "error": _crop(re.sub(r"^((litellm\.)?\w+Error: |OpenAIException - )+", "", str(error)), 120)}
+                row["latency_s"] = round(time.perf_counter() - started, 2)
+                if agent:
+                    litlm_health.record_check(route, row)
+                return row
         return await asyncio.gather(*(_one(r) for r in route_list))
 
     # Failed probes are expected; keep LiteLLM's per-failure tracebacks off stderr.
@@ -818,6 +860,9 @@ async def acomplete(
         kwargs["reasoning_effort"] = reasoning_effort
     if temperature is not None:
         kwargs["temperature"] = temperature
+    if kwargs.get("tools") and "tool_choice" not in kwargs:
+        # "auto" is the OpenAI default, but some backends (Albert) only call tools when it is explicit.
+        kwargs["tool_choice"] = "auto"
     validate_args(kwargs)
     if caching: _ensure_cache()
     if json and "response_format" not in kwargs: kwargs["response_format"] = {"type": "json_object"}
@@ -888,7 +933,7 @@ async def acomplete(
         models = routes(model, fallbacks)
         if debug:
             print(f"litlm fallback models: {models}")
-        if api_key_envs and (len(models) != 1 or not model.startswith(("albert/", "openrouter/", "nvidia_nim/", "inferx/", "direct/"))):
+        if api_key_envs and (len(models) != 1 or not model.startswith(("albert/", "openrouter/", "nvidia_nim/", "inferx/", "vercel/", "direct/"))):
             raise ValueError("api_key_envs requires one exact provider route")
         pool = _KeyPool(api_key_envs, per_key_rpm) if api_key_envs else None
         besteffort = model == "besteffort" or model.startswith("besteffort/")
@@ -916,6 +961,11 @@ async def acomplete(
                     continue
                 call_kwargs = _with_provider_env(m, kwargs)
                 if cc and m.startswith("openrouter/"): call_kwargs["cache_control"] = cc
+                litellm_model = _litellm_model(m)
+                if m.startswith("nvidia_nim/") and kwargs.get("tools"):
+                    # Some LiteLLM releases reject tools for nvidia_nim; NIM itself is OpenAI-compatible.
+                    litellm_model = "openai/" + m[len("nvidia_nim/"):]
+                    call_kwargs.setdefault("api_base", "https://integrate.api.nvidia.com/v1")
 
                 key_index = key_env = None
                 if pool:
@@ -944,7 +994,7 @@ async def acomplete(
                                 num_retries=num_retries,timeout=timeout,cache_dir=CACHE_DIR if caching else None,**call_kwargs)
                         else:
                             request = acompletion(
-                                model=_litellm_model(m), messages=r, caching=caching,
+                                model=litellm_model, messages=r, caching=caching,
                                 num_retries=num_retries, max_tokens=max_tokens,
                                 timeout=timeout, **call_kwargs,
                             )

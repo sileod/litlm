@@ -10,7 +10,8 @@ setup(
     url="https://github.com/sileod/litlm",
     py_modules=["litlm", "litlm_providers", "litlm_cli", "litlm_decisions", "litlm_health"],
     install_requires=[
-        "litellm",
+        # Compromised releases (1.82.7/1.82.8: TeamPCP; 1.107.0: Oct 2026 malicious fork publish).
+        "litellm!=1.82.7,!=1.82.8,!=1.107.0",
         "httpx",
         "tqdm",          # Required for progress bars
         "requests",      # Required for fetching OpenRouter models
