@@ -19,6 +19,8 @@ import appdirs
 import os, logging, re, sys
 import time
 from litlm_providers import _fallback_models, _litellm_model
+import itertools
+import litlm_health
 from litlm_decisions import adecision_completion, validate_questions, ensemble, aensemble
 
 # Quiet LiteLLM's own noise (opt out with LITLM_QUIET=0). The warning filters are
@@ -207,6 +209,29 @@ def _quota_exhausted(exc):
     )
 
 
+def _failure_kind(exc):
+    """Coarse failure class used by the route health log and besteffort cooldowns."""
+    msg = str(exc).lower()
+    if _quota_exhausted(exc):
+        return "quota"
+    def is_a(*names):  # tolerate LiteLLM versions lacking some exception classes
+        return isinstance(exc, tuple(c for c in (getattr(litellm, n, None) for n in names) if isinstance(c, type)))
+    if isinstance(exc, TimeoutError) or is_a("Timeout"):
+        return "timeout"
+    if is_a("NotFoundError") or ("404" in msg and "not found" in msg):
+        return "not_found"
+    if is_a("AuthenticationError", "PermissionDeniedError"):
+        return "auth"
+    if is_a("RateLimitError") or "429" in msg:
+        return "rate_limit"
+    return "error"
+
+
+_KEY_TURN = itertools.count()
+# Older LiteLLM releases have no UnsupportedParamsError; an unmatched stand-in keeps except clauses valid.
+_UnsupportedParamsError = getattr(litellm, "UnsupportedParamsError", None) or type("_NoUnsupportedParamsError", (Exception,), {})
+
+
 def _nvidia_key():
     return os.environ.get("NVIDIA_NIM_API_KEY") or os.environ.get("NVIDIA_API_KEY")
 
@@ -231,6 +256,10 @@ def _with_provider_env(model, kwargs):
         if "api_base" not in call_kwargs and "base_url" not in call_kwargs:
             call_kwargs["api_base"] = os.environ.get(
                 "ALBERT_API_BASE", "https://albert.api.etalab.gouv.fr/v1")
+    elif model.startswith("inferx/"):
+        call_kwargs.setdefault("api_key", os.environ.get("INFERX_API_KEY"))
+        if "api_base" not in call_kwargs and "base_url" not in call_kwargs:
+            call_kwargs["api_base"] = os.environ.get("INFERX_API_BASE", "https://model.inferx.net/endpoints/v1")
     return {k: v for k, v in call_kwargs.items() if v is not None}
 
 
@@ -299,6 +328,7 @@ _PROVIDER_KEYS = {
     "openrouter": ("OPENROUTER_API_KEY",),
     "nvidia_nim": ("NVIDIA_NIM_API_KEY", "NVIDIA_API_KEY"),
     "albert": ("ALBERT_API_KEY",),
+    "inferx": ("INFERX_API_KEY",),
     "gemini": ("GEMINI_API_KEY",),
     "openai": ("OPENAI_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY",),
@@ -308,6 +338,60 @@ _PROVIDER_KEYS = {
 def doctor() -> Dict[str, bool]:
     """Which provider API keys are set (values are never read out)."""
     return {name: any(os.environ.get(k) for k in keys) for name, keys in _PROVIDER_KEYS.items()}
+
+
+def health(since_s: float = 24 * 3600) -> List[Dict[str, Any]]:
+    """Per-route success rate, median latency and cooldown from the local health log."""
+    return litlm_health.stats(since_s)
+
+
+def probe(targets: Union[str, Sequence[str]] = "besteffort", timeout: float = 45, max_tokens: int = 256,
+          max_concurrency: int = 8) -> List[Dict[str, Any]]:
+    """Send one tiny request to each route and log the outcome (fills the health log).
+
+    ``targets`` is ``"besteffort"`` (its full ranked ladder, ignoring cooldowns), a provider
+    catalogue (``"albert"``, ``"nvidia_nim"``, ``"inferx"``), exact routes, or a mix.
+    """
+    from litlm_providers import _besteffort_models, _free_catalogue
+    if isinstance(targets, str):
+        targets = [t for t in targets.split(",") if t]
+    route_list = []
+    for target in targets:
+        if target == "besteffort" or target.startswith("besteffort/"):
+            route_list += _besteffort_models(target, healthy=False)
+        elif target.rstrip("/") in ("albert", "nvidia_nim", "nim", "inferx"):
+            prefix = "nvidia_nim/" if target.rstrip("/") == "nim" else target.rstrip("/") + "/"
+            route_list += [r for r in _free_catalogue() if r.startswith(prefix)]
+        else:
+            route_list.append(target)
+    route_list = list(dict.fromkeys(route_list))
+    prompt = "What is 17+25? Answer with the number only."
+
+    async def _probe_all():
+        sem = asyncio.Semaphore(max_concurrency)
+
+        async def _one(route):
+            async with sem:
+                started = time.perf_counter()
+                try:
+                    answer = await acomplete(prompt, model=route, max_tokens=max_tokens, num_retries=0,
+                                             timeout=timeout, attempt_timeout=timeout + 5, show_progress=False)
+                    return {"route": route, "ok": bool(str(answer).strip()), "correct": "42" in str(answer),
+                            "latency_s": round(time.perf_counter() - started, 2)}
+                except Exception as error:
+                    return {"route": route, "ok": False, "kind": _failure_kind(error),
+                            "latency_s": round(time.perf_counter() - started, 2),
+                            "error": _crop(re.sub(r"^((litellm\.)?\w+Error: |OpenAIException - )+", "", str(error)), 120)}
+        return await asyncio.gather(*(_one(r) for r in route_list))
+
+    # Failed probes are expected; keep LiteLLM's per-failure tracebacks off stderr.
+    lite_logger = logging.getLogger("LiteLLM")
+    level = lite_logger.level
+    lite_logger.setLevel(logging.CRITICAL)
+    try:
+        return _run_sync(_probe_all())
+    finally:
+        lite_logger.setLevel(level)
 
 
 def _cache_control(prompt_cache, cache_control):
@@ -804,10 +888,12 @@ async def acomplete(
         models = routes(model, fallbacks)
         if debug:
             print(f"litlm fallback models: {models}")
-        if api_key_envs and (len(models) != 1 or not model.startswith(("albert/", "openrouter/", "nvidia_nim/", "direct/"))):
+        if api_key_envs and (len(models) != 1 or not model.startswith(("albert/", "openrouter/", "nvidia_nim/", "inferx/", "direct/"))):
             raise ValueError("api_key_envs requires one exact provider route")
         pool = _KeyPool(api_key_envs, per_key_rpm) if api_key_envs else None
+        besteffort = model == "besteffort" or model.startswith("besteffort/")
         disabled_routes = set()
+        exhausted_keys = set()
         cc = _cache_control(prompt_cache, cache_control)
         # rpm throttle: pace request STARTS to stay under `rpm` (parallel underneath, up to max_concurrency).
         _interval = 60.0 / rpm if rpm else 0.0
@@ -831,13 +917,20 @@ async def acomplete(
                 call_kwargs = _with_provider_env(m, kwargs)
                 if cc and m.startswith("openrouter/"): call_kwargs["cache_control"] = cc
 
-                key_index = None
+                key_index = key_env = None
                 if pool:
                     key_index, key = await pool.acquire()
                     if key_index is None:
                         last = RuntimeError("all configured API keys are disabled for this batch")
                         break
                     call_kwargs["api_key"] = key
+                    key_env = pool.names[key_index]
+                elif besteffort and "api_key" not in kwargs and litlm_health.key_envs(m):
+                    # Spread besteffort calls over every key of the provider (KEY, KEY_2, ...).
+                    envs = [k for k in litlm_health.key_envs(m) if k not in exhausted_keys] or litlm_health.key_envs(m)
+                    key_env = envs[next(_KEY_TURN) % len(envs)]
+                    call_kwargs["api_key"] = os.environ[key_env]
+                attempt_started = time.perf_counter()
 
                 # Retry loop for local parameter dropping (0 network requests wasted)
                 while True:
@@ -867,11 +960,12 @@ async def acomplete(
                         try: res._litlm_latency_s = time.perf_counter() - started
                         except Exception: pass
                         _record_cost(res, m)
+                        litlm_health.record(m, True, latency_s=time.perf_counter() - attempt_started, key_env=key_env)
                         if adaptive: adaptive.observe(None, generation)
                         if debug:
                             print(f"litlm succeeded with model: {m}")
                         return res
-                    except litellm.UnsupportedParamsError as e:
+                    except _UnsupportedParamsError as e:
                         # This is a local pre-flight error in litellm, no network request was made yet.
                         if "reasoning_effort" in str(e) and _drop_reasoning_effort(call_kwargs):
                             # Automatically ignore reasoning_effort if litellm says it's unsupported
@@ -890,6 +984,7 @@ async def acomplete(
                     except TimeoutError as e:
                         if adaptive: adaptive.observe(e, generation)
                         last = TimeoutError(f"litlm timed out after {timeout}s while calling {m}")
+                        litlm_health.record(m, False, "timeout", time.perf_counter() - attempt_started, key_env, last)
                         if debug:
                             print(f"litlm failed with model {m}: TimeoutError: {last}")
                         break
@@ -907,13 +1002,26 @@ async def acomplete(
                             continue
                         if debug:
                             print(f"litlm failed with model {m}: {type(e).__name__}: {e}")
+                        kind = _failure_kind(e)
+                        litlm_health.record(m, False, kind, time.perf_counter() - attempt_started, key_env, e)
                         if pool and (_quota_exhausted(e) or isinstance(e, litellm.AuthenticationError)):
                             pool.disabled.add(key_index)
                             key_index, key = await pool.acquire()
                             if key_index is not None:
                                 call_kwargs["api_key"] = key
+                                key_env = pool.names[key_index]
+                                attempt_started = time.perf_counter()
                                 continue
-                        if _quota_exhausted(e):
+                        if besteffort and key_env and not pool and kind in ("quota", "auth"):
+                            # One exhausted key must not cost the route (e.g. the floor): try its other keys.
+                            exhausted_keys.add(key_env)
+                            spare = [k for k in litlm_health.key_envs(m) if k not in exhausted_keys]
+                            if spare:
+                                key_env = spare[0]
+                                call_kwargs["api_key"] = os.environ[key_env]
+                                attempt_started = time.perf_counter()
+                                continue
+                        if _quota_exhausted(e) or (besteffort and kind in ("not_found", "auth")):
                             disabled_routes.add(m)
                             if debug:
                                 print(f"litlm disabling exhausted route for this batch: {m}")

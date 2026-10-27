@@ -6,7 +6,7 @@ import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from litlm import complete, doctor, routes
+from litlm import complete, doctor, health, probe, routes
 
 
 DEFAULT_MODEL = "openrouter/openai/gpt-4.1-nano"
@@ -146,7 +146,9 @@ def _parser():
         "  litlm --lines --input prompts.txt --out answers.jsonl   # checkpointed, rerun to resume\n"
         "  litlm --input rows.jsonl --template 'Review: {text}' --choices pos,neg --fields text\n"
         "  litlm --routes -m deepseek-v4-flash\n"
-        "  litlm --doctor",
+        "  litlm --doctor\n"
+        "  litlm -m besteffort 'prompt'          # best healthy free model, floor albert/deepseek-v4-flash-0731\n"
+        "  litlm --probe besteffort,nim && litlm --health",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("prompt", nargs="*", help="prompt text; stdin is used when omitted")
@@ -168,6 +170,11 @@ def _parser():
                         metavar="F,...", help="keep only these JSON record fields on stdout, e.g. text,cost")
     parser.add_argument("--routes", action="store_true", help="print the provider routes for --model and exit")
     parser.add_argument("--doctor", action="store_true", help="print which provider keys are set and exit")
+    parser.add_argument("--probe", metavar="TARGETS", nargs="?", const="besteffort",
+                        help="send one tiny request per route (besteffort, albert, nim, inferx, or exact routes; "
+                        "comma-separated), log the outcomes and exit")
+    parser.add_argument("--health", action="store_true",
+                        help="print per-route success rate, latency and cooldown from the health log and exit")
     parser.add_argument("--caching", action="store_true")
     parser.add_argument("--prompt-cache", nargs="?", const=True, default=False, type=_value)
     parser.add_argument("--cache-control", type=_value, metavar="JSON")
@@ -302,6 +309,19 @@ def main(argv=None):
         for name, present in status.items():
             print(f"{name}: {'set' if present else 'missing'}")
         return 0 if any(status.values()) else 1
+    if args.probe:
+        rows = probe(args.probe)
+        for row in sorted(rows, key=lambda r: (not r["ok"], r["latency_s"])):
+            status = "ok " if row["ok"] else row.get("kind", "error")
+            print(f"{status:10s} {row['latency_s']:7.2f}s  {row['route']}  {row.get('error', '')}".rstrip())
+        return 0 if any(row["ok"] for row in rows) else 1
+    if args.health:
+        for row in health():
+            p50 = f"{row['p50_latency_s']:.2f}s" if row["p50_latency_s"] is not None else "-"
+            cool = f"  cooldown {row['cooldown_s'] // 60}m" if row["cooldown_s"] else ""
+            print(f"{row['ok_rate']:5.0%} of {row['attempts']:<4d} p50 {p50:>7s}  last={row['last']:<10s} "
+                  f"{row['route']}{cool}")
+        return 0
     if args.routes:
         try:
             for route in routes(args.model, args.fallbacks):

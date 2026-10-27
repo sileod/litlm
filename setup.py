@@ -8,7 +8,7 @@ setup(
     long_description_content_type="text/markdown",
     author="Damien Sileo",
     url="https://github.com/sileod/litlm",
-    py_modules=["litlm", "litlm_providers", "litlm_cli", "litlm_decisions"],
+    py_modules=["litlm", "litlm_providers", "litlm_cli", "litlm_decisions", "litlm_health"],
     install_requires=[
         "litellm",
         "httpx",

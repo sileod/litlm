@@ -284,6 +284,42 @@ next route. Already in-flight requests may still settle. Set `attempt_timeout`
 for a hard wall-clock bound around providers that fail to honor their own
 request timeout.
 
+## Best-effort free models
+
+`model="besteffort"` picks the best free model that currently works:
+
+```python
+complete("Prove it briefly", model="besteffort")          # ranked by AA intelligence index
+complete(rows, template="...", model="besteffort/coding")  # ranked by AA coding index
+```
+
+```bash
+litlm -m besteffort "prompt"
+litlm --routes -m besteffort     # current ladder, best first
+litlm --probe besteffort         # one tiny request per rung; also: albert, nim, inferx, exact routes
+litlm --health                   # success rate, median latency, cooldowns
+```
+
+The ladder lists the Albert, NVIDIA NIM and InferX catalogues for the keys you
+have set. It ranks them by their [Artificial Analysis](https://artificialanalysis.ai/)
+index and keeps only models that score above the floor,
+`albert/deepseek-v4-flash-0731`. The floor is always the last rung and is never
+skipped. The AA list comes from the free API (`ARTIFICIAL_ANALYSIS_API_KEY`, read
+from the environment or from `~/.config/litlm/env`) and is cached for a day.
+Without a key, a bundled snapshot ladder is used.
+
+Every provider attempt, in any mode, is appended to
+`~/.cache/litlm/health.jsonl` (`LITLM_HEALTH_LOG` sets the path, `0` disables
+it). Besteffort skips a route while its latest attempt is cooling down: a
+"not found" error (NIM lists many models it does not serve) or an auth failure
+for 24 h, an exhausted quota for 3 h (per key: the route stays usable while
+another key works), a timeout for 15 min, and other errors for 5 min. Within a
+batch, a route that returns "not found" or an auth failure is dropped for the
+remaining items. Calls rotate over every set key of a provider (`KEY`, `KEY_2`,
+… `KEY_9`), and an exhausted key fails over to the next one.
+`LITLM_BESTEFFORT=route,route` replaces the ranked ladder, and
+`LITLM_BESTEFFORT_FLOOR` replaces the floor.
+
 ## Useful controls
 
 Common options are explicit and typed; additional LiteLLM parameters pass through unchanged:

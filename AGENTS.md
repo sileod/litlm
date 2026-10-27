@@ -18,6 +18,7 @@ summary line.
 | Inside Python | `complete(inputs, template=..., choices=..., json=...)` |
 | Inside async code | `await acomplete(...)` (same arguments) |
 | Tool calls | `complete(msgs, tools=...)`, then read `.tool_calls` and `.message` |
+| Best free model that works now | `-m besteffort` (floor: Albert deepseek-v4-flash); `--health`, `--probe` |
 
 ## Rules that save you tokens
 
@@ -59,7 +60,7 @@ summary line.
   `direct/<litellm-provider>/<model>`) is not rerouted. The route that
   answered is recorded as `model`.
 - Keys come from the environment: `OPENROUTER_API_KEY`, `NVIDIA_NIM_API_KEY`
-  (or `NVIDIA_API_KEY`), `ALBERT_API_KEY`, `GEMINI_API_KEY`, and so on.
+  (or `NVIDIA_API_KEY`), `ALBERT_API_KEY`, `INFERX_API_KEY`, `GEMINI_API_KEY`, and so on.
   Never echo their values.
 
 ## Python equivalents
