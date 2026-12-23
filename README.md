@@ -116,7 +116,7 @@ For large jobs on one provider, name the environment variables holding its keys:
 litlm -i rows.jsonl -t 'Classify: {text}' --choices yes,no \
   -m albert/deepseek-v4-flash-0731 \
   --api-key-envs KEY,KEY_2,KEY_3,KEY_4 \
-  --per-key-rpm 40 --max-concurrency 16 --num-retries 0 -o labels.jsonl
+  --per-key-rpm 40 --max-concurrency 16 -o labels.jsonl
 ```
 
 The pool balances request starts across keys and paces each key independently.
@@ -125,8 +125,11 @@ disabled for the batch, and another key on the same provider is tried; ordinary
 request failures remain retryable through the checkpoint. The pool requires an
 exact provider route and every named variable to be set. Duplicate key values
 share one slot. Limits apply to each `complete()` call; separate processes do
-not coordinate their quotas. Use `--num-retries 0` for pacing every attempt;
-LiteLLM's internal retries otherwise happen inside a reserved request slot.
+not coordinate their quotas. A refused call (429) rests its key for as long as the
+provider asks (else 10 to 60 seconds) and is retried on another key, up to
+`--num-retries` times; timeouts and server errors are retried through the pool too.
+`--api-key-envs all` uses every key of the provider that is set (KEY, KEY_2, ...)
+and paces Albert at 45 requests per minute per key unless `--per-key-rpm` is given.
 
 In Python, use `complete(..., api_key_envs=[...], per_key_rpm=40)`.
 Keys are read from the environment at runtime; checkpoint keys and resume

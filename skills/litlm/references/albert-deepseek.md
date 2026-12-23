@@ -28,7 +28,6 @@ complete(
     extra_body={"chat_template_kwargs": {"thinking": True}},
     api_key_envs=["KEY", "KEY_2", "KEY_3", "KEY_4"],
     per_key_rpm=35,
-    num_retries=0,
     max_tokens=8192,
     timeout=300,
     attempt_timeout=330,
