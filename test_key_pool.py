@@ -100,3 +100,56 @@ def test_background_progress_reports_eta(capsys):
         result = litlm.complete(['q', 'r'], model='albert/test', show_progress=False, progress_interval=0.001)
     assert result == ['ok', 'ok']
     assert 'ETA ' in capsys.readouterr().err
+
+
+def test_refused_call_rests_its_key_and_uses_another(monkeypatch):
+    monkeypatch.setenv('POOL_A', 'busy')
+    monkeypatch.setenv('POOL_B', 'free')
+    seen = []
+    async def request(**kwargs):
+        assert kwargs['num_retries'] == 0  # LiteLLM must not repeat the call on the same key
+        seen.append(kwargs['api_key'])
+        if kwargs['api_key'] == 'busy':
+            raise litellm.RateLimitError('50 requests per minute exceeded', model='test', llm_provider='openai')
+        return response()
+    with patch.object(litlm, 'acompletion', request):
+        batch = litlm.complete(['q'] * 5, model='albert/test', api_key_envs=['POOL_A', 'POOL_B'], per_key_rpm=6000,
+                               max_concurrency=1, show_progress=False)
+    assert batch == ['ok'] * 5
+    assert seen.count('busy') == 1
+
+
+def test_refused_call_fails_after_its_retries(monkeypatch):
+    monkeypatch.setenv('POOL_A', 'busy')
+    calls = []
+    async def request(**kwargs):
+        calls.append(1)
+        raise litellm.RateLimitError('slow down', model='test', llm_provider='openai')
+    with patch.object(litlm, 'acompletion', request), patch.object(litlm, '_retry_after', lambda error, attempt: 0.01):
+        batch = litlm.complete(['q', 'r'], model='albert/test', api_key_envs=['POOL_A'], per_key_rpm=6000, num_retries=2)
+    assert all(item.failed for item in batch) and len(calls) == 6
+
+
+def test_all_finds_every_key_and_paces_albert(monkeypatch):
+    for i in range(2, 10):
+        monkeypatch.delenv(f'ALBERT_API_KEY_{i}', raising=False)
+    monkeypatch.setenv('ALBERT_API_KEY', 'first')
+    monkeypatch.setenv('ALBERT_API_KEY_3', 'third')
+    pools = []
+    class Pool(litlm._KeyPool):
+        def __init__(self, names, rpm):
+            super().__init__(names, rpm)
+            pools.append((list(names), rpm))
+    async def request(**kwargs):
+        return response()
+    with patch.object(litlm, 'acompletion', request), patch.object(litlm, '_KeyPool', Pool):
+        litlm.complete(['q', 'r'], model='albert/test', api_key_envs='all')
+    assert pools == [(['ALBERT_API_KEY', 'ALBERT_API_KEY_3'], 45)]
+
+
+def test_progress_in_a_log_file_is_not_a_bar(capsys):
+    async def request(**kwargs):
+        return response()
+    with patch.object(litlm, 'acompletion', request):
+        litlm.complete(['q'] * 20, model='albert/test')
+    assert capsys.readouterr().err == ''

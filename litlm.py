@@ -228,6 +228,7 @@ def _failure_kind(exc):
 
 
 _KEY_TURN = itertools.count()
+PER_KEY_RPM = {"albert": 45}  # paces used with api_key_envs="all" when per_key_rpm is not given (Albert refuses above 50)
 # Older LiteLLM releases have no UnsupportedParamsError; an unmatched stand-in keeps except clauses valid.
 _UnsupportedParamsError = getattr(litellm, "UnsupportedParamsError", None) or type("_NoUnsupportedParamsError", (Exception,), {})
 
@@ -623,6 +624,10 @@ def get_failure(call_id: Optional[int] = None) -> Optional[Exception]:
     failures = get_failures(call_id)
     return failures[-1].error if failures else None
 
+def _draws_bars():
+    """A terminal or a notebook redraws the progress bar in place; a log file would keep every update."""
+    return sys.stderr.isatty() or "notebook" in tq.__module__
+
 def _error_groups(errors):
     """Exception counts and first messages, ordered by count then first occurrence."""
     by_type = {}
@@ -712,6 +717,15 @@ class _AdaptiveConcurrency:
                     increases=self.increases, decreases=self.decreases)
 
 
+def _retry_after(error, attempt):
+    """Seconds to rest a key after a refused call: the provider's Retry-After, else 10, 20, 40, then 60."""
+    headers = getattr(getattr(error, "response", None), "headers", None) or {}
+    try:
+        return min(120.0, max(0.0, float(headers.get("retry-after"))))
+    except (TypeError, ValueError):
+        return min(60.0, 10.0 * 2 ** attempt)
+
+
 class _KeyPool:
     """Reserve the earliest per-key request slot without blocking other keys."""
     def __init__(self, names, rpm):
@@ -719,6 +733,7 @@ class _KeyPool:
         self.names = [next(name for name in names if os.environ[name] == key) for key in self.keys]
         self.interval = 60.0 / rpm if rpm else 0.0
         self.next_start = [0.0] * len(self.keys)
+        self.resting_until = [0.0] * len(self.keys)
         self.used = [0] * len(self.keys)
         self.disabled = set()
         self.lock = asyncio.Lock()
@@ -737,10 +752,16 @@ class _KeyPool:
             self.used[i] = self.counter
         if slot > now:
             await asyncio.sleep(slot - now)
-        # Another in-flight request may have discovered an invalid key while we waited.
-        if i in self.disabled:
+        # Another in-flight request may have found this key invalid, or over its limit, while we waited.
+        if i in self.disabled or asyncio.get_running_loop().time() < self.resting_until[i]:
             return await self.acquire()
         return i, self.keys[i]
+
+    def rest(self, i, seconds):
+        """Start nothing on this key for a while; other keys take over."""
+        until = asyncio.get_running_loop().time() + seconds
+        self.resting_until[i] = max(self.resting_until[i], until)
+        self.next_start[i] = max(self.next_start[i], until)
 
 
 async def acomplete(
@@ -759,7 +780,7 @@ async def acomplete(
     debug: bool = False,
     max_concurrency: Optional[int] = 64,
     rpm: Optional[float] = None,
-    api_key_envs: Optional[Sequence[str]] = None,
+    api_key_envs: Optional[Union[str, Sequence[str]]] = None,
     per_key_rpm: Optional[float] = None,
     progress_interval: Optional[float] = None,
     reasoning_effort: Optional[str] = None,
@@ -779,7 +800,8 @@ async def acomplete(
         model: Provider/model name or a bare model name resolved through configured fallbacks.
         system: Optional system message prepended to each prompt.
         json: Request JSON output and parse it before returning.
-        show_progress: Display a compact tqdm progress bar for batches.
+        show_progress: Display a compact tqdm progress bar for batches; when
+            stderr is a log file, a one-line status every 30 seconds instead.
         caching: Cache complete responses locally so identical calls can be reused.
         prompt_cache: Enable provider prompt caching; ``"1h"`` requests a one-hour TTL.
         cache_control: Explicit provider cache-control object.
@@ -797,9 +819,12 @@ async def acomplete(
             fixed. Does not change prompts, batch sizes, retries or models.
         rpm: Maximum request starts per minute; ``None`` disables throttling.
         api_key_envs: Environment variable names of interchangeable keys for
-            one exact provider route. Values are never stored in checkpoints.
-        per_key_rpm: Request starts per minute for each key in the pool.
-            Set num_retries=0 to have every network attempt paced by litlm.
+            one exact provider route, or ``"all"`` for every key of the provider
+            that is set (KEY, KEY_2, ...). Values are never stored in checkpoints.
+            With a pool, litlm does the ``num_retries`` retries itself: a refused
+            call (429) rests its key and goes to another one.
+        per_key_rpm: Request starts per minute for each key in the pool
+            (with ``"all"``, Albert defaults to 45).
         progress_interval: Seconds between compact stderr progress/ETA lines,
             useful for non-terminal batch jobs; None disables these lines.
         reasoning_effort: Reasoning level such as ``"none"``, ``"low"``, or ``"high"``.
@@ -841,6 +866,12 @@ async def acomplete(
         if isinstance(choices, str) or not choices:
             raise ValueError("choices must be a non-empty sequence of labels")
         choices = list(choices)
+    if api_key_envs == "all":
+        api_key_envs = litlm_health.key_envs(model)
+        if not api_key_envs:
+            raise ValueError(f"no API key is set for {model}")
+        if per_key_rpm is None:
+            per_key_rpm = PER_KEY_RPM.get(model.split("/")[0])
     if api_key_envs is not None:
         if isinstance(api_key_envs, str) or not api_key_envs:
             raise ValueError("api_key_envs must be a non-empty sequence of environment names")
@@ -927,6 +958,9 @@ async def acomplete(
             on_result(index, result)
         return result
 
+    if show_progress and not _draws_bars():
+        show_progress, progress_interval = False, progress_interval or 30
+
     # Async Runner
     adaptive = _AdaptiveConcurrency(max_concurrency) if adaptive_concurrency else None
     async def _runner():
@@ -981,6 +1015,7 @@ async def acomplete(
                     key_env = envs[next(_KEY_TURN) % len(envs)]
                     call_kwargs["api_key"] = os.environ[key_env]
                 attempt_started = time.perf_counter()
+                pool_retries = 0
 
                 # Retry loop for local parameter dropping (0 network requests wasted)
                 while True:
@@ -995,7 +1030,8 @@ async def acomplete(
                         else:
                             request = acompletion(
                                 model=litellm_model, messages=r, caching=caching,
-                                num_retries=num_retries, max_tokens=max_tokens,
+                                # with a key pool, litlm retries itself: LiteLLM would repeat on the same key, unpaced
+                                num_retries=0 if pool else num_retries, max_tokens=max_tokens,
                                 timeout=timeout, **call_kwargs,
                             )
                         res = (
@@ -1056,6 +1092,17 @@ async def acomplete(
                         litlm_health.record(m, False, kind, time.perf_counter() - attempt_started, key_env, e)
                         if pool and (_quota_exhausted(e) or isinstance(e, litellm.AuthenticationError)):
                             pool.disabled.add(key_index)
+                            key_index, key = await pool.acquire()
+                            if key_index is not None:
+                                call_kwargs["api_key"] = key
+                                key_env = pool.names[key_index]
+                                attempt_started = time.perf_counter()
+                                continue
+                        elif pool and decisions is None and pool_retries < num_retries and (
+                                kind in ("rate_limit", "timeout") or (getattr(e, "status_code", None) or 0) >= 500):
+                            if kind == "rate_limit":
+                                pool.rest(key_index, _retry_after(e, pool_retries))
+                            pool_retries += 1
                             key_index, key = await pool.acquire()
                             if key_index is not None:
                                 call_kwargs["api_key"] = key
@@ -1126,7 +1173,7 @@ async def acomplete(
                         elapsed = now - progress_started
                         eta = int((len(tasks) - completed) * elapsed / completed)
                         tuning = f", concurrency {adaptive.limit}/{adaptive.ceiling}" if adaptive else ""
-                        print(f"litlm: {completed}/{len(tasks)} settled, "
+                        print(f"litlm: {completed}/{len(tasks)} settled, {failed} failed, "
                               f"ETA {eta // 60}m {eta % 60}s{tuning}", file=sys.stderr)
                         last_progress = now
                     if result.failed:
@@ -1220,7 +1267,7 @@ def complete(
     debug: bool = False,
     max_concurrency: Optional[int] = 64,
     rpm: Optional[float] = None,
-    api_key_envs: Optional[Sequence[str]] = None,
+    api_key_envs: Optional[Union[str, Sequence[str]]] = None,
     per_key_rpm: Optional[float] = None,
     progress_interval: Optional[float] = None,
     reasoning_effort: Optional[str] = None,

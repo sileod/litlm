@@ -40,9 +40,10 @@ summary line.
 - Keep `max_tokens` small for labels and short answers. For throughput, set
   `--max-concurrency` (default 64, 0 means unbounded) and `--rpm` rather than
   writing your own loops.
-- Multiple keys for one exact route: `--api-key-envs KEY,KEY_2`
-  with `--per-key-rpm 40 --num-retries 0`. Python takes `api_key_envs=[...]`
-  and `per_key_rpm=40`. Quotas are paced per call, not across processes.
+- Multiple keys for one exact route: `--api-key-envs all` (or `KEY,KEY_2`) with
+  `--per-key-rpm 40`. Python takes `api_key_envs="all"` (or a list) and
+  `per_key_rpm=40`; `all` knows the pace of Albert. A refused call (429) rests its key
+  and is retried on another. Quotas are paced per call, not across processes.
 
 ## Contracts
 

@@ -188,7 +188,7 @@ def _parser():
     parser.add_argument("--adaptive-concurrency", action="store_true",
                         help="adapt concurrency below --max-concurrency; keep configured RPM ceilings")
     parser.add_argument("--rpm", type=float)
-    parser.add_argument("--api-key-envs", type=lambda s: [name.strip() for name in s.split(",") if name.strip()],
+    parser.add_argument("--api-key-envs", type=lambda s: s if s == "all" else [name.strip() for name in s.split(",") if name.strip()],
                         help="comma-separated environment names of interchangeable keys; requires an exact route")
     parser.add_argument("--per-key-rpm", type=float, help="maximum request starts per minute for each pooled key")
     parser.add_argument("--progress-interval", type=float, default=30,
