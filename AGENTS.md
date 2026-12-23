@@ -37,6 +37,10 @@ summary line.
   `batch.resume(timeout=180, max_concurrency=8)`.
 - **Avoid paying twice across reruns:** use `caching=True` (Python) or
   `--caching` (CLI).
+- **Do not let the last slow calls hold you up:** `--deadline 300` (Python
+  `deadline=300`) returns what is done; rerun or `resume()` for the rest.
+- Empty replies in a batch are failures, not answers. With a reasoning model, give
+  8k `max_tokens` or more; `batch.resume(max_tokens=32000)` asks the empty ones again.
 - Keep `max_tokens` small for labels and short answers. For throughput, set
   `--max-concurrency` (default 64, 0 means unbounded) and `--rpm` rather than
   writing your own loops.
@@ -62,7 +66,8 @@ summary line.
   answered is recorded as `model`.
 - Keys come from the environment: `OPENROUTER_API_KEY`, `NVIDIA_NIM_API_KEY`
   (or `NVIDIA_API_KEY`), `ALBERT_API_KEY`, `INFERX_API_KEY`, `GEMINI_API_KEY`, and so on.
-  Never echo their values.
+  Never echo their values. `~/.config/litlm/env` (lines `NAME_API_KEY=value`, or a
+  link to such a file) supplies the ones that are not set, so no `source` is needed.
 
 ## Python equivalents
 

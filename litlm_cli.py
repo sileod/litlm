@@ -184,6 +184,8 @@ def _parser():
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument("--attempt-timeout", type=float)
+    parser.add_argument("--deadline", type=float,
+                        help="seconds the whole batch may take; unfinished items fail and the same -o command retries them")
     parser.add_argument("--max-concurrency", type=int, default=64, help="0 means unbounded")
     parser.add_argument("--adaptive-concurrency", action="store_true",
                         help="adapt concurrency below --max-concurrency; keep configured RPM ceilings")
@@ -356,6 +358,7 @@ def main(argv=None):
         max_tokens=args.max_tokens,
         timeout=args.timeout,
         attempt_timeout=args.attempt_timeout,
+        deadline=args.deadline,
         debug=args.debug,
         max_concurrency=args.max_concurrency,
         adaptive_concurrency=args.adaptive_concurrency,

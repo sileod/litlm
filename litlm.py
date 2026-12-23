@@ -777,6 +777,7 @@ async def acomplete(
     max_tokens: int = 1024,
     timeout: Optional[float] = 60,
     attempt_timeout: Optional[float] = None,
+    deadline: Optional[float] = None,
     debug: bool = False,
     max_concurrency: Optional[int] = 64,
     rpm: Optional[float] = None,
@@ -811,6 +812,9 @@ async def acomplete(
         attempt_timeout: Optional hard wall-clock bound around an entire
             provider attempt. Unlike `timeout`, this also covers providers
             that fail to honor LiteLLM's request timeout.
+        deadline: Seconds the whole batch may take. Items unfinished by then
+            become ``Failure`` items (retry them with ``resume()``), so a few slow
+            calls do not hold back the others.
         debug: Print provider routing and fallback details.
         max_concurrency: Maximum simultaneous batch requests (default 64);
             ``None`` or ``0`` is unbounded.
@@ -853,7 +857,12 @@ async def acomplete(
         ``batch.resume(timeout=...)`` to retry only failed batch positions in place,
         and ``batch.summary()`` for a one-line status. In a batch, replies that
         fail ``json``/``choices`` parsing are ``Failure`` items; a scalar raises.
+        So are empty batch replies without a tool call: usually the reasoning used
+        up ``max_tokens``, and ``batch.resume(max_tokens=...)`` asks again.
     """
+    litlm_health.load_env()
+    if deadline is not None and deadline <= 0:
+        raise ValueError("deadline must be positive")
     if decisions is not None:
         if decisions is not True:validate_questions(decisions)
         if not model.startswith('openrouter/') or fallbacks or system or choices or json or prompt_cache or cache_control:
@@ -949,6 +958,9 @@ async def acomplete(
                     raw = str(result)
                     result = Text(str(match_choice(raw, choices)), response, call_id, reqs[index])
                     result.raw_text = raw
+                elif is_batch and not result.strip() and not result.tool_calls:
+                    raise ValueError(f"empty reply (finish_reason={result.finish_reason}, max_tokens={max_tokens}): "
+                                     "reasoning may have used the whole budget")
                 elif json:
                     result.data = extract_json(str(result))
             except ValueError as error:
@@ -1144,6 +1156,17 @@ async def acomplete(
             tasks = [_bounded(r) for r in reqs]
         else:
             tasks = [_one(r) for r in reqs]
+        if deadline:
+            end = asyncio.get_running_loop().time() + deadline
+            async def _by_deadline(task):
+                left = end - asyncio.get_running_loop().time()
+                try:
+                    return await asyncio.wait_for(task, left)
+                except asyncio.TimeoutError:
+                    if asyncio.get_running_loop().time() < end:
+                        raise  # the call's own timeout
+                    raise TimeoutError(f"unfinished at the batch deadline of {deadline:g}s") from None
+            tasks = [_by_deadline(task) for task in tasks]
         if (show_progress or on_result is not None or progress_interval) and len(reqs) > 1:
             results = [None] * len(tasks)
             batch_cost = 0.0
@@ -1228,6 +1251,7 @@ async def acomplete(
             "max_tokens": max_tokens,
             "timeout": timeout,
             "attempt_timeout": attempt_timeout,
+            "deadline": deadline,
             "debug": debug,
             "max_concurrency": max_concurrency,
             "rpm": rpm,
@@ -1264,6 +1288,7 @@ def complete(
     max_tokens: int = 1024,
     timeout: Optional[float] = 60,
     attempt_timeout: Optional[float] = None,
+    deadline: Optional[float] = None,
     debug: bool = False,
     max_concurrency: Optional[int] = 64,
     rpm: Optional[float] = None,

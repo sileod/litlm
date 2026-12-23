@@ -1,5 +1,7 @@
 import asyncio
 import io
+import os
+import time
 from contextlib import redirect_stderr
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -197,3 +199,43 @@ def test_default_concurrency_is_bounded():
         peak = 0
         litlm.complete(["x"] * 200, model="openrouter/t", show_progress=False, max_concurrency=None)
         assert peak == 200
+
+
+def _reply(text, finish="stop"):
+    message = SimpleNamespace(content=text, tool_calls=None)
+    return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason=finish)], usage=None, model="t",
+                           _hidden_params={})
+
+
+def test_empty_batch_reply_is_a_failure_that_resume_repairs():
+    async def request(**kwargs):
+        return _reply("" if kwargs["max_tokens"] < 100 and kwargs["messages"][0]["content"] == "hard" else "ok", "length")
+    with patch.object(litlm, "acompletion", request):
+        batch = litlm.complete(["easy", "hard"], model="direct/openai/t", max_tokens=10, show_progress=False)
+        assert [x.failed for x in batch] == [False, True] and "empty reply" in str(batch[1].error)
+        assert batch.resume(max_tokens=1000) == ["ok", "ok"]
+        assert litlm.complete("hard", model="direct/openai/t", max_tokens=10) == ""
+
+
+def test_deadline_returns_what_is_done():
+    async def request(**kwargs):
+        if kwargs["messages"][0]["content"] == "slow":
+            await asyncio.sleep(30)
+        return _reply("ok")
+    started = time.monotonic()
+    with patch.object(litlm, "acompletion", request):
+        batch = litlm.complete(["fast", "slow", "fast"], model="direct/openai/t", deadline=1, show_progress=False)
+    assert time.monotonic() - started < 10
+    assert [x.failed for x in batch] == [False, True, False] and "deadline" in str(batch[1].error)
+
+
+def test_keys_come_from_the_config_file_when_unset(monkeypatch):
+    import litlm_health
+    monkeypatch.setenv("ALBERT_API_KEY", "from-shell")
+    monkeypatch.setenv("ALBERT_API_KEY_2", "x")
+    monkeypatch.delenv("ALBERT_API_KEY_2")  # registered with monkeypatch, so the loaded value is undone
+    litlm_health._CONFIG_ENV.write_text("export ALBERT_API_KEY='file'\nALBERT_API_KEY_2=\"second\"\nPATH=/nowhere\n")
+    path = os.environ["PATH"]
+    litlm_health.load_env()
+    assert os.environ["ALBERT_API_KEY"] == "from-shell" and os.environ["ALBERT_API_KEY_2"] == "second"
+    assert os.environ["PATH"] == path

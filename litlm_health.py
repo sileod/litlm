@@ -73,6 +73,18 @@ def config_env(name):
     return None
 
 
+def load_env():
+    """Set the ``..._API_KEY`` variables (also ``_2``, ``_3``, ...) of ~/.config/litlm/env that the environment lacks."""
+    try:
+        lines = _CONFIG_ENV.read_text().splitlines()
+    except OSError:
+        return
+    for line in lines:
+        found = re.match(r"\s*(?:export\s+)?(\w+_API_KEY(?:_\d+)?)=(.+)", line)
+        if found:
+            os.environ.setdefault(found[1], found[2].strip().strip("'\""))
+
+
 def key_envs(route):
     """Set environment names holding keys for a route's provider: BASE, BASE_2, ... BASE_9."""
     if route.startswith("nvidia_nim/") and os.environ.get("NVIDIA_NIM_API_KEY"):
