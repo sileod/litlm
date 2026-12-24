@@ -41,7 +41,9 @@ def _vibe(folder, model, effort):
             "--max-turns", "3", "--approval-policy", "ask", "--output", "text", "--output-dir", f"{folder}/out"]
 
 
-HARNESSES = {"vibe": _vibe}  # name -> command line for one question; it writes out/export.json with usage and outcome
+# name -> f(folder, model, effort): the command that answers folder/prompt.txt under folder/system.txt on its output.
+# It may write out/export.json with `usage` and `outcome`, as Vibe does. Call register() after adding one.
+HARNESSES = {"vibe": _vibe}
 
 
 def is_harness(route):

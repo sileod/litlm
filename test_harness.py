@@ -69,3 +69,9 @@ def test_the_cache_keeps_thinking_levels_apart():
     q = f"cached {time.time()}"
     levels = [json.loads(litlm.complete(q, model="vibe/some-model", reasoning_effort=e))[1] for e in ("low", "high", "low")]
     assert levels == ["low", "high", "low"]
+
+
+def test_another_harness_can_be_added(monkeypatch):
+    monkeypatch.setitem(litlm_harness.HARNESSES, "echo", lambda folder, model, effort: ["cat", f"{folder}/prompt.txt"])
+    litlm_harness.register()
+    assert litlm.complete("hello", model="echo/any", caching=False) == "hello"

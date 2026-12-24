@@ -301,6 +301,22 @@ fallbacks work as for other models. `reasoning_effort` sets Vibe's thinking leve
 are ignored. Vibe adds about 6,000 input tokens of its own per call and a few seconds of CPU, so at most 12 calls run
 at once (`LITLM_HARNESS_CONCURRENCY` changes this).
 
+Only Vibe is built in. Another harness needs a function that returns its headless command line for one question; the
+prompt and system prompt are in files, and the reply is what the command prints:
+
+```python
+import litlm_harness
+
+def mytool(folder, model, effort):
+    return ["mytool", "--model", model, "--system", f"{folder}/system.txt", "--ask", f"{folder}/prompt.txt"]
+
+litlm_harness.HARNESSES["mytool"] = mytool
+litlm_harness.register()
+complete("Hello", model="mytool/some-model")
+```
+
+Turn the harness's tools off in that command: litlm gives it an empty folder, not a sandbox.
+
 ## Best-effort free models
 
 `model="besteffort"` picks the best free model that currently works:
