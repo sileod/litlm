@@ -65,13 +65,18 @@ def test_a_timeout_kills_the_process(tmp_path):
         os.kill(int((tmp_path / "pid").read_text()), 0)
 
 
-def test_the_cache_keeps_thinking_levels_apart():
-    q = f"cached {time.time()}"
-    levels = [json.loads(litlm.complete(q, model="vibe/some-model", reasoning_effort=e))[1] for e in ("low", "high", "low")]
-    assert levels == ["low", "high", "low"]
-
 
 def test_another_harness_can_be_added(monkeypatch):
     monkeypatch.setitem(litlm_harness.HARNESSES, "echo", lambda folder, model, effort: ["cat", f"{folder}/prompt.txt"])
     litlm_harness.register()
     assert litlm.complete("hello", model="echo/any", caching=False) == "hello"
+
+
+def test_cached_replies_differ_by_effort(tmp_path, monkeypatch):
+    monkeypatch.setattr(litlm, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(litlm, "_CACHE_READY", False)
+    monkeypatch.setattr(litlm.litellm, "cache", None)
+    thinking = lambda effort: json.loads(litlm.complete("same", model="vibe/some-model", caching=True, num_retries=0, reasoning_effort=effort))[1]
+    assert [thinking(e) for e in ("low", "high", "low", None)] == ["low", "high", "low", None]
+    monkeypatch.setitem(os.environ, "PATH", str(tmp_path))                     # no harness any more: only the cache can answer
+    assert [thinking(e) for e in ("low", "high", None)] == ["low", "high", None]

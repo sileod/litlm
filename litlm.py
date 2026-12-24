@@ -4,7 +4,7 @@
 is the native async API for async runtimes. Set ``LITLM_QUIET=0`` to keep
 LiteLLM's own logging and warnings untouched.
 """
-import asyncio
+import asyncio, hashlib
 import json as jsonlib
 import threading
 import litellm
@@ -122,6 +122,14 @@ def _ensure_cache():
     if not CACHE_DIR.exists(): CACHE_DIR.mkdir(parents=True, exist_ok=True)
     litellm.cache = Cache(type="disk", disk_cache_dir=str(CACHE_DIR))
     _CACHE_READY = True
+
+def _cache_scope(call_kwargs):
+    """LiteLLM leaves extra_body, and so the reasoning effort, out of its cache key: a namespace keeps the replies apart."""
+    extra, control = call_kwargs.get("extra_body"), call_kwargs.get("cache") or {}
+    if not extra:
+        return call_kwargs
+    digest = hashlib.sha256(jsonlib.dumps(extra, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    return {**call_kwargs, "cache": {**control, "namespace": ":".join(filter(None, (control.get("namespace"), digest)))}}
 
 def validate_args(kwargs):
     """Warns on likely typos in arguments."""
@@ -1050,7 +1058,7 @@ async def acomplete(
                                 model=litellm_model, messages=r, caching=caching,
                                 # with a key pool, litlm retries itself: LiteLLM would repeat on the same key, unpaced
                                 num_retries=0 if pool else num_retries, max_tokens=max_tokens,
-                                timeout=timeout, **call_kwargs,
+                                timeout=timeout, **(_cache_scope(call_kwargs) if caching else call_kwargs),
                             )
                         res = (
                             await asyncio.wait_for(request, timeout=attempt_timeout)

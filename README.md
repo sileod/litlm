@@ -449,6 +449,8 @@ Local response caching avoids paying twice for identical calls and survives proc
 answer = complete("Expensive stable query", caching=True)
 ```
 
+The reasoning effort and anything in `extra_body` are part of the key.
+
 Provider-side prompt caching is separate:
 
 ```python
