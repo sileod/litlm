@@ -15,7 +15,11 @@ from pathlib import Path
 import litellm
 
 CONCURRENCY = int(os.environ.get("LITLM_HARNESS_CONCURRENCY", 12))
-SYSTEM = "Answer the user's message directly. You have no tools."
+SYSTEM = "Answer the user's message directly."
+# Vibe 3.2 offers `run_typescript` and `bash` whatever --enabled-tools says. With one turn, a model that calls a tool gets no
+# result and no second turn: the call fails, and no answer can come from code.
+NO_TOOLS = ("Tools are switched off, including run_typescript and bash, even if they are listed. Calling one ends the conversation "
+            "without an answer. Work everything out yourself and reply in text.")
 
 
 class HarnessError(RuntimeError):
@@ -38,7 +42,7 @@ def split_messages(messages):
 def _vibe(folder, model, effort):
     return ["vibe", "--prompt-file", f"{folder}/prompt.txt", "--system-prompt-file", f"{folder}/system.txt",
             "--model", model, *(["--thinking", effort] if effort else []), "--enabled-tools", "none",
-            "--max-turns", "3", "--approval-policy", "ask", "--output", "text", "--output-dir", f"{folder}/out"]
+            "--max-turns", "1", "--approval-policy", "ask", "--output", "text", "--output-dir", f"{folder}/out"]
 
 
 # name -> f(folder, model, effort): the command that answers folder/prompt.txt under folder/system.txt on its output.
@@ -55,7 +59,7 @@ async def ask(harness, model, messages, effort=None, timeout=None):
     system, prompt = split_messages(messages)
     with tempfile.TemporaryDirectory(prefix="litlm-harness-") as folder:
         Path(folder, "prompt.txt").write_text(prompt)
-        Path(folder, "system.txt").write_text(system)
+        Path(folder, "system.txt").write_text(f"{system}\n\n{NO_TOOLS}")
         Path(folder, "work").mkdir()
         p = await asyncio.create_subprocess_exec(
             *HARNESSES[harness](folder, model, effort), cwd=f"{folder}/work", start_new_session=True,

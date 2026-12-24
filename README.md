@@ -298,7 +298,8 @@ complete(questions, model="vibe/glm-5-3", reasoning_effort="high", timeout=300)
 
 Each call is a separate process in an empty folder with every tool off. Batches, caching, retries, timeouts and
 fallbacks work as for other models. `reasoning_effort` sets Vibe's thinking level. `max_tokens` and `temperature`
-are ignored. Vibe adds about 6,000 input tokens of its own per call and a few seconds of CPU, so at most 12 calls run
+are ignored. The model cannot run code: Vibe 3.2 still offers it a code tool, so litlm gives it a single turn, and a call
+that uses a tool fails instead of answering. Vibe adds about 6,000 input tokens of its own per call and a few seconds of CPU, so at most 12 calls run
 at once (`LITLM_HARNESS_CONCURRENCY` changes this).
 
 Only Vibe is built in. Another harness needs a function that returns its headless command line for one question; the
