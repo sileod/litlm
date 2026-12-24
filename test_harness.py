@@ -80,3 +80,14 @@ def test_cached_replies_differ_by_effort(tmp_path, monkeypatch):
     assert [thinking(e) for e in ("low", "high", "low", None)] == ["low", "high", "low", None]
     monkeypatch.setitem(os.environ, "PATH", str(tmp_path))                     # no harness any more: only the cache can answer
     assert [thinking(e) for e in ("low", "high", None)] == ["low", "high", None]
+
+
+def test_a_cached_reply_does_not_survive_new_instructions(tmp_path, monkeypatch):
+    monkeypatch.setattr(litlm, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(litlm, "_CACHE_READY", False)
+    monkeypatch.setattr(litlm.litellm, "cache", None)
+    call = lambda: litlm.complete("same", model="vibe/some-model", caching=True, num_retries=0)
+    first = call()
+    assert call() == first
+    monkeypatch.setattr(litlm_harness, "NO_TOOLS", "New instructions.")
+    assert call() != first and "New instructions." in call()

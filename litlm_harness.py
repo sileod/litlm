@@ -54,6 +54,11 @@ def is_harness(route):
     return route.split("/", 1)[0] in HARNESSES
 
 
+def call_signature(route):
+    """What a reply depends on besides the messages, the model and the effort: the command and the fixed instructions."""
+    return [HARNESSES[route.split("/", 1)[0]]("", "", None), SYSTEM, NO_TOOLS]
+
+
 async def ask(harness, model, messages, effort=None, timeout=None):
     """(reply, usage dict) of one headless call. The process group is killed on timeout or cancellation."""
     system, prompt = split_messages(messages)

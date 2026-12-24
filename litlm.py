@@ -123,9 +123,12 @@ def _ensure_cache():
     litellm.cache = Cache(type="disk", disk_cache_dir=str(CACHE_DIR))
     _CACHE_READY = True
 
-def _cache_scope(call_kwargs):
-    """LiteLLM leaves extra_body, and so the reasoning effort, out of its cache key: a namespace keeps the replies apart."""
+def _cache_scope(call_kwargs, model=""):
+    """LiteLLM leaves extra_body, and so the reasoning effort, out of its cache key: a namespace keeps the replies apart.
+    For a harness it also holds how the harness is called, so no reply survives a change of its options or instructions."""
     extra, control = call_kwargs.get("extra_body"), call_kwargs.get("cache") or {}
+    if litlm_harness.is_harness(model):
+        extra = {**(extra or {}), "harness": litlm_harness.call_signature(model)}
     if not extra:
         return call_kwargs
     digest = hashlib.sha256(jsonlib.dumps(extra, sort_keys=True, default=str).encode()).hexdigest()[:16]
@@ -1058,7 +1061,7 @@ async def acomplete(
                                 model=litellm_model, messages=r, caching=caching,
                                 # with a key pool, litlm retries itself: LiteLLM would repeat on the same key, unpaced
                                 num_retries=0 if pool else num_retries, max_tokens=max_tokens,
-                                timeout=timeout, **(_cache_scope(call_kwargs) if caching else call_kwargs),
+                                timeout=timeout, **(_cache_scope(call_kwargs, m) if caching else call_kwargs),
                             )
                         res = (
                             await asyncio.wait_for(request, timeout=attempt_timeout)
