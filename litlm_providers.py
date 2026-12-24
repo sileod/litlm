@@ -7,13 +7,14 @@ as-is (no fuzzy fallback). ``direct/<litellm-provider>/<model>`` bypasses litlm 
 directly to LiteLLM. Albert (albert.api.etalab.gouv.fr) is an OpenAI-compatible endpoint, so it is
 reached through litellm's openai/ handler + api_base (see _litellm_model); so is InferX.
 ``besteffort`` (or ``besteffort/coding``) resolves to the best healthy free routes, ending on a floor
-model (see litlm_health).
+model (see litlm_health). ``vibe/<model>`` asks a coding harness on its subscription (see litlm_harness).
 """
 import os
 import requests
 from datetime import datetime, timedelta
 from functools import lru_cache
 
+import litlm_harness
 import litlm_health
 
 # --- provider config / caches ---
@@ -220,7 +221,7 @@ def _fallback_models(model):
         return [model]
     if model.startswith("nvidia_nim/"):
         return [f"nvidia_nim/{_nvidia_slug(_strip_prefix(model))}"]
-    if model.startswith(("albert/", "inferx/", "vercel/")):
+    if model.startswith(("albert/", "inferx/", "vercel/")) or litlm_harness.is_harness(model):
         return [model]
     if model == "besteffort" or model.startswith("besteffort/"):
         return _besteffort_models(model)

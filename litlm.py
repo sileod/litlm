@@ -20,6 +20,7 @@ import os, logging, re, sys
 import time
 from litlm_providers import _fallback_models, _litellm_model
 import itertools
+import litlm_harness
 import litlm_health
 from litlm_decisions import adecision_completion, validate_questions, ensemble, aensemble
 
@@ -32,6 +33,7 @@ if os.environ.get("LITLM_QUIET", "1") != "0":
     litellm.suppress_debug_info = True
 
 
+litlm_harness.register()
 _LOCAL = threading.local()
 
 
@@ -261,6 +263,8 @@ def _with_provider_env(model, kwargs):
         call_kwargs.setdefault("api_key", os.environ.get("INFERX_API_KEY"))
         if "api_base" not in call_kwargs and "base_url" not in call_kwargs:
             call_kwargs["api_base"] = os.environ.get("INFERX_API_BASE", "https://model.inferx.net/endpoints/v1")
+    elif litlm_harness.is_harness(model):
+        call_kwargs = _normalize_reasoning(call_kwargs)  # LiteLLM refuses reasoning_effort for a custom provider
     elif model.startswith("vercel/"):
         # Vercel AI Gateway (paid, OpenAI-compatible): vercel/<creator>/<model>, never in besteffort.
         call_kwargs.setdefault("api_key", os.environ.get("AI_GATEWAY_API_KEY"))
@@ -871,6 +875,8 @@ async def acomplete(
         raise ValueError("json and choices cannot be combined")
     if adaptive_concurrency and (type(max_concurrency) is not int or max_concurrency <= 0):
         raise ValueError("adaptive_concurrency requires a positive integer max_concurrency ceiling")
+    if litlm_harness.is_harness(model) and not adaptive_concurrency:  # each call is a process on this machine
+        max_concurrency = min(max_concurrency or litlm_harness.CONCURRENCY, litlm_harness.CONCURRENCY)
     if choices is not None:
         if isinstance(choices, str) or not choices:
             raise ValueError("choices must be a non-empty sequence of labels")

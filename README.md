@@ -287,6 +287,20 @@ next route. Already in-flight requests may still settle. Set `attempt_timeout`
 for a hard wall-clock bound around providers that fail to honor their own
 request timeout.
 
+## Coding harnesses as models
+
+`vibe/<model>` asks [Mistral Vibe](https://github.com/mistralai/mistral-vibe) in headless mode, on its subscription,
+instead of an API. The `vibe` command must be installed and signed in.
+
+```python
+complete(questions, model="vibe/glm-5-3", reasoning_effort="high", timeout=300)
+```
+
+Each call is a separate process in an empty folder with every tool off. Batches, caching, retries, timeouts and
+fallbacks work as for other models. `reasoning_effort` sets Vibe's thinking level. `max_tokens` and `temperature`
+are ignored. Vibe adds about 6,000 input tokens of its own per call and a few seconds of CPU, so at most 12 calls run
+at once (`LITLM_HARNESS_CONCURRENCY` changes this).
+
 ## Best-effort free models
 
 `model="besteffort"` picks the best free model that currently works:

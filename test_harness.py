@@ -1,0 +1,71 @@
+import json, os, stat, sys, time
+
+import pytest
+
+import litlm
+import litlm_harness
+
+FAKE = f'''#!{sys.executable}
+import json, os, sys, time
+a = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+prompt, system = open(a["--prompt-file"]).read(), open(a["--system-prompt-file"]).read()
+if "SLEEP" in prompt:
+    open(os.environ["FAKE_PID"], "w").write(str(os.getpid())); time.sleep(60)
+bad = "LIMIT" in prompt
+os.makedirs(a["--output-dir"])
+json.dump(dict(outcome="error" if bad else "finished", error="usage limit reached" if bad else None,
+               usage=dict(input_tokens=7, output_tokens=2, total_tokens=9)), open(a["--output-dir"] + "/export.json", "w"))
+print(json.dumps([a["--model"], a.get("--thinking"), a["--enabled-tools"], system, prompt, os.listdir(".")]))
+sys.exit(3 if bad else 0)
+'''
+
+
+@pytest.fixture(autouse=True)
+def fake_vibe(tmp_path, monkeypatch):
+    exe = tmp_path / "bin" / "vibe"
+    exe.parent.mkdir()
+    exe.write_text(FAKE)
+    exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{exe.parent}:{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_PID", str(tmp_path / "pid"))
+
+
+def ask(x, **kw):
+    return litlm.complete(x, model="vibe/some-model", caching=False, num_retries=0, **kw)
+
+
+def test_a_harness_answers_like_a_model():
+    r = ask("hello", system="Be brief.", reasoning_effort="high")
+    model, thinking, tools, system, prompt, files = json.loads(r)
+    assert (model, thinking, tools, system, prompt, files) == ("some-model", "high", "none", "Be brief.", "hello", [])
+    assert r.usage.total_tokens == 9
+
+
+def test_a_batch_keeps_order():
+    assert [json.loads(r)[4] for r in ask(["a", "b", "c"])] == ["a", "b", "c"]
+
+
+def test_a_longer_exchange_is_a_transcript():
+    turns = [{"role": "system", "content": "S"}, {"role": "user", "content": "x"},
+             {"role": "assistant", "content": "y"}, {"role": "user", "content": "z"}]
+    assert litlm_harness.split_messages(turns) == ("S", "USER: x\n\nASSISTANT: y\n\nUSER: z\n\nASSISTANT:")
+
+
+def test_a_failed_run_is_a_failure_not_an_answer():
+    good, bad = ask(["a", "LIMIT"])
+    assert json.loads(good)[4] == "a"
+    assert isinstance(bad, litlm.Failure) and "usage limit reached" in str(bad.error)
+
+
+def test_a_timeout_kills_the_process(tmp_path):
+    good, late = ask(["a", "SLEEP"], timeout=5)
+    assert json.loads(good)[4] == "a" and isinstance(late, litlm.Failure) and "no answer in 5" in str(late.error)
+    time.sleep(.3)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "pid").read_text()), 0)
+
+
+def test_the_cache_keeps_thinking_levels_apart():
+    q = f"cached {time.time()}"
+    levels = [json.loads(litlm.complete(q, model="vibe/some-model", reasoning_effort=e))[1] for e in ("low", "high", "low")]
+    assert levels == ["low", "high", "low"]

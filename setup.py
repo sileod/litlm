@@ -8,7 +8,7 @@ setup(
     long_description_content_type="text/markdown",
     author="Damien Sileo",
     url="https://github.com/sileod/litlm",
-    py_modules=["litlm", "litlm_providers", "litlm_cli", "litlm_decisions", "litlm_health"],
+    py_modules=["litlm", "litlm_providers", "litlm_cli", "litlm_decisions", "litlm_health", "litlm_harness"],
     install_requires=[
         # Compromised releases (1.82.7/1.82.8: TeamPCP; 1.107.0: Oct 2026 malicious fork publish).
         "litellm!=1.82.7,!=1.82.8,!=1.107.0",
