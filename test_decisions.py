@@ -30,7 +30,7 @@ def test_decisions_preserve_states_distributions_usage_and_route(monkeypatch):
     states=[{'text':'source one','images':[{'bytes':'encoded-image'}]},'source two']
     out=litlm.complete(states,decisions=QUESTIONS,model='openrouter/perplexity/pplx-decider-v1.1-27b',show_progress=False)
     assert [json.loads(r.content)['state'] for r in calls]==states
-    assert all(str(r.url)=='https://openrouter.ai/api/alpha/decisions' for r in calls)
+    assert all(str(r.url)=='https://openrouter.ai/api/v1/decisions' for r in calls)
     assert all(r.headers['Authorization']=='Bearer private-test-key' for r in calls)
     assert out[0].data['answers']['eligible']['probabilities']['unknown']==0.1
     assert out[0].data['model']=='dated-model' and out[0].cost==0.001
@@ -186,3 +186,29 @@ def test_ensemble_preserves_mean_of_rounded_native_probabilities(monkeypatch):
     probabilities=result.data['answers']['eligible']['probabilities']
     assert probabilities['yes']==pytest.approx(0.495)
     assert sum(probabilities.values())==pytest.approx(0.995)
+
+
+LOCATED={'where':{'type':'extract_text','instructions':'The body of b'},'all':{'type':'multi_extract_text'}}
+
+
+def located(where,span):
+    return {'answers':{'where':{'type':'extract_text','value':where,'span':span},
+                       'all':{'type':'multi_extract_text','value':['a','b'],'spans':[[0,1],None]}}}
+
+
+def test_locate_questions_and_provider_preferences_are_sent(monkeypatch):
+    calls=[]
+    def handle(request):calls.append(json.loads(request.content));return httpx.Response(200,json=located('b',[2,3]))
+    transport(monkeypatch,handle)
+    out=litlm.complete('a b',decisions=LOCATED,model='openrouter/test',extra_body={'provider':{'zdr':True}},show_progress=False)
+    assert out.data['answers']['where']['span']==[2,3]
+    assert calls==[{'model':'test','state':'a b','questions':LOCATED,'provider':{'zdr':True}}]
+
+
+def test_a_span_must_delimit_its_passage():
+    litlm_decisions.validate_answers(located(None,None),LOCATED,state='a b')
+    with pytest.raises(ValueError):litlm_decisions.validate_answers(located('b',[0,1]),LOCATED,state='a b')
+
+
+def test_an_ensemble_refuses_locate_questions():
+    with pytest.raises(ValueError):litlm.ensemble('a b',['openrouter/one','openrouter/two'],LOCATED)

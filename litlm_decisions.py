@@ -11,12 +11,17 @@ import httpx
 import litellm
 
 
+JUDGMENTS=('noul','choice','score')
+LOCATE=('extract_text','multi_extract_text')  # a passage of the state, or several, with character spans
+
+
 def validate_questions(questions):
     if not isinstance(questions, dict) or not questions:
         raise ValueError('decisions must be a nonempty named question mapping')
     for name, question in questions.items():
-        if not isinstance(name,str) or not isinstance(question,dict) or question.get('type') not in ('noul','choice','score'):
-            raise ValueError('Each decision needs a name and type noul, choice or score')
+        if not isinstance(name,str) or not isinstance(question,dict) or question.get('type') not in JUDGMENTS+LOCATE:
+            raise ValueError('Each decision needs a name and type '+', '.join(JUDGMENTS+LOCATE))
+        if question['type'] in LOCATE and 'instructions' not in question:continue
         if not isinstance(question.get('instructions'),str) or not question['instructions'].strip():
             raise ValueError('Each decision needs instructions')
         criteria=question.get('criteria')
@@ -26,13 +31,28 @@ def validate_questions(questions):
             raise ValueError('score needs an ordered criteria list')
 
 
-def validate_answers(data, questions, *, sum_tolerance=None):
+def _validate_located(name, answer, state):
+    """Each passage is text; its span, when given, delimits that passage in a text state."""
+    if answer['type']=='extract_text':
+        values,spans=[answer.get('value')],[answer.get('span')]
+        if values==[None]:return
+    else:
+        values=answer.get('value') or [];spans=answer.get('spans') or [None]*len(values)
+    if not isinstance(values,list) or len(values)!=len(spans) or any(not isinstance(v,str) for v in values):
+        raise ValueError(f'Decision {name!r} has malformed passages')
+    if isinstance(state,str) and any(span and state[span[0]:span[1]]!=value for value,span in zip(values,spans)):
+        raise ValueError(f'Decision {name!r} has a span that does not delimit its passage')
+
+
+def validate_answers(data, questions, *, state=None, sum_tolerance=None):
     answers=data.get('answers')
     if not isinstance(answers,dict) or set(answers)!=set(questions):
         raise ValueError('Decisions response has missing or unexpected questions')
     for name,question in questions.items():
         answer=answers[name]
         if answer.get('type')!=question['type']:raise ValueError('Decision answer type mismatch')
+        if question['type'] in LOCATE:
+            _validate_located(name,answer,state);continue
         if question['type']=='noul':values=[answer.get('noul')]
         else:
             keys=list(question['criteria']) if question['type']=='choice' else [str(i) for i in range(len(question['criteria']))]
@@ -51,14 +71,14 @@ def validate_answers(data, questions, *, sum_tolerance=None):
 
 
 async def adecision_completion(*, model, state, questions, api_key=None, timeout=60, num_retries=0,
-                               cache_dir=None, api_base=None, base_url=None, extra_headers=None, **kwargs):
+                               cache_dir=None, api_base=None, base_url=None, extra_headers=None, extra_body=None, **kwargs):
     if kwargs:raise ValueError('Unsupported Decisions parameters: '+', '.join(sorted(kwargs)))
     if not api_key:raise ValueError('An OpenRouter API key is required for decisions')
     base=(base_url or api_base or 'https://openrouter.ai').rstrip('/')
     if base.endswith('/api/v1'):base=base[:-7]
     elif base.endswith('/api'):base=base[:-4]
-    url=base+'/api/alpha/decisions'
-    payload=dict(model=model.removeprefix('openrouter/'),state=state,questions=questions)
+    url=base+'/api/v1/decisions'
+    payload={**(extra_body or {}),'model':model.removeprefix('openrouter/'),'state':state,'questions':questions}
     path=None
     if cache_dir:
         key=hashlib.sha256((url+json.dumps(payload,sort_keys=True,ensure_ascii=False)).encode()).hexdigest()
@@ -76,14 +96,14 @@ async def adecision_completion(*, model, state, questions, api_key=None, timeout
                     error=litellm.AuthenticationError if response.status_code in (401,403) else litellm.RateLimitError if response.status_code in (402,429) else litellm.BadRequestError
                     raise error(message=message,model=model,llm_provider='openrouter',response=response)
                 data=response.json();break
-        try:validate_answers(data,questions)
+        try:validate_answers(data,questions,state=state)
         except ValueError as error:
             error.raw_response=data
             raise
         if path:
             temporary=path.with_suffix('.'+uuid.uuid4().hex+'.tmp')
             temporary.write_text(json.dumps(data,ensure_ascii=False));temporary.replace(path)
-    validate_answers(data,questions)
+    validate_answers(data,questions,state=state)
     return SimpleNamespace(model=data.get('model',model),usage=data.get('usage',{}),_litlm_decisions=data,
         _hidden_params={'response_cost':0.0} if cache_hit else {},
         choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(data,ensure_ascii=False)),finish_reason='stop')])
@@ -99,6 +119,9 @@ async def aensemble(inputs, models, decisions, weights=None, **kwargs):
     from litlm import acomplete, Failure, Text
     if isinstance(models,str) or len(models)<2 or len(set(models))!=len(models):
         raise ValueError('An ensemble needs at least two distinct model routes')
+    bundles=inputs if isinstance(inputs,list) else [inputs]
+    if any(q.get('type') in LOCATE for b in (bundles if decisions is True else [{'questions':decisions}]) for q in b['questions'].values()):
+        raise ValueError('An ensemble averages probabilities; ask locate questions of one model at a time')
     weights=list(weights) if weights is not None else [1.0]*len(models)
     if len(weights)!=len(models) or any(not math.isfinite(w) or w<=0 for w in weights):
         raise ValueError('Each ensemble member needs a finite positive weight')
