@@ -203,3 +203,25 @@ def test_cli_routes_and_doctor(monkeypatch, capsys):
     assert litlm_cli.main(["--doctor"]) == 0
     out = capsys.readouterr().out
     assert "openrouter: set" in out and "secret-value" not in out
+
+
+def test_length_retries_checkpoint_final_answer_only(tmp_path):
+    import litlm
+    limits = []
+
+    async def request(**kwargs):
+        limits.append(kwargs["max_tokens"])
+        finish = "length" if len(limits) == 1 else "stop"
+        message = SimpleNamespace(content="" if finish == "length" else "done", tool_calls=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message,finish_reason=finish)], usage=None,
+                               model="test", _hidden_params={"response_cost": .1})
+
+    dest = tmp_path / "out.jsonl"
+    cmd = ["query", "-m", "direct/openai/t", "--max-tokens","8","--length-retries","2",
+           "--max-tokens-cap","12","-o",str(dest)]
+    with patch.object(litlm,"acompletion",request):
+        assert litlm_cli.main(cmd) == 0
+        assert litlm_cli.main(cmd) == 0
+    assert limits == [8,12]
+    assert json.loads(dest.read_text())["cost"] == .2
+    assert json.loads(dest.read_text())["token_limits"] == [8,12]

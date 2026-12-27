@@ -60,6 +60,8 @@ def _record(result):
         "reasoning": _jsonable(getattr(result, "reasoning", None)),
         "failed": failed,
     }
+    if getattr(result, "token_limits", None):
+        data["token_limits"] = result.token_limits
     if failed:
         error = getattr(result, "error", None)
         if hasattr(error, "raw_response"):
@@ -182,6 +184,9 @@ def _parser():
     parser.add_argument("--cache-control", type=_value, metavar="JSON")
     parser.add_argument("--num-retries", type=int, default=3)
     parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument("--length-retries", type=int, default=0,
+                        help="restart truncated replies up to K times, doubling the output allowance")
+    parser.add_argument("--max-tokens-cap", type=int, help="ceiling for --length-retries")
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument("--attempt-timeout", type=float)
     parser.add_argument("--deadline", type=float,
@@ -297,7 +302,7 @@ def _run_checkpointed(inputs, call, args, path):
     ok = sum(not r.get("failed") for r in values)
     failed = sum(bool(r.get("failed")) for r in values)
     missing = len(inputs) - len(values)
-    cost = sum(float(r.get("cost") or 0) for r in values if not r.get("failed"))
+    cost = sum(float(r.get("cost") or 0) for r in values)
     line = f"{ok}/{len(inputs)} ok ({reused} reused), {failed} failed"
     if missing:
         line += f", {missing} missing"
@@ -356,6 +361,8 @@ def main(argv=None):
         cache_control=args.cache_control,
         num_retries=args.num_retries,
         max_tokens=args.max_tokens,
+        length_retries=args.length_retries,
+        max_tokens_cap=args.max_tokens_cap,
         timeout=args.timeout,
         attempt_timeout=args.attempt_timeout,
         deadline=args.deadline,

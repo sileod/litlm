@@ -239,3 +239,78 @@ def test_keys_come_from_the_config_file_when_unset(monkeypatch):
     litlm_health.load_env()
     assert os.environ["ALBERT_API_KEY"] == "from-shell" and os.environ["ALBERT_API_KEY_2"] == "second"
     assert os.environ["PATH"] == path
+
+
+def test_length_retries_isolate_items_and_bill_attempts(monkeypatch):
+    calls, saved = [], []
+    monkeypatch.setenv("KEY_A", "a")
+    monkeypatch.setenv("KEY_B", "b")
+
+    async def request(**kwargs):
+        name = kwargs["messages"][0]["content"]
+        limit = kwargs["max_tokens"]
+        calls.append((name, limit, kwargs["api_key"]))
+        reply = _reply("partial" if limit == 20 else "", "length") if name == "hard" and limit < 35 else _reply("done")
+        reply._hidden_params["response_cost"] = 0.25
+        return reply
+
+    with patch.object(litlm, "acompletion", request):
+        result = litlm.complete(["hard", "easy"], model="openrouter/t", api_key_envs=["KEY_A", "KEY_B"],
+            max_tokens=10, length_retries=2, max_tokens_cap=35, num_retries=0, max_concurrency=1,
+            show_progress=False, on_result=lambda i, x: saved.append((i,x)))
+    assert result == ["done", "done"]
+    assert saved == [(0,"done"), (1,"done")]
+    assert calls == [("hard",10,"a"), ("hard",20,"b"), ("hard",35,"a"), ("easy",10,"b")]
+    assert [r.cost for r in result] == [.75,.25]
+    assert len(litlm._COSTS) == 4
+
+
+def test_exhausted_length_failure_and_resume():
+    limits = []
+
+    async def request(**kwargs):
+        limits.append(kwargs["max_tokens"])
+        return _reply("unfinished", "length") if len(limits) < 5 else _reply("done")
+
+    with patch.object(litlm, "acompletion", request):
+        batch = litlm.complete(["x"], model="direct/openai/t", max_tokens=4,
+                               length_retries=5, max_tokens_cap=14)
+        assert batch[0].failed and "max_tokens=14" in str(batch[0].error)
+        assert limits == [4,8,14]
+        assert batch.resume() == ["done"]
+        assert limits == [4,8,14,4,8]
+
+
+def test_length_retries_respect_k_and_finish_reason():
+    limits = []
+
+    async def request(**kwargs):
+        limits.append(kwargs["max_tokens"])
+        return _reply("", "stop" if len(limits) == 4 else "length")
+
+    with patch.object(litlm, "acompletion", request):
+        with pytest.raises(ValueError, match="max_tokens=40"):
+            litlm.complete("x", model="direct/openai/t", max_tokens=10, length_retries=2)
+        assert litlm.complete(["x"],model="direct/openai/t",max_tokens=10,length_retries=2)[0].failed
+        assert limits == [10,20,40,10]
+        with pytest.raises(ValueError, match="length_retries"):
+            litlm.complete("x",length_retries=-1)
+        with pytest.raises(ValueError, match="max_tokens_cap"):
+            litlm.complete("x",max_tokens=10,max_tokens_cap=8)
+
+
+def test_length_retries_async_json_preserve_original_prompt():
+    calls = []
+
+    async def request(**kwargs):
+        calls.append((kwargs["messages"], kwargs["max_tokens"]))
+        if len(calls) == 1:
+            return _reply('{"answer":', "length")
+        return _reply('{"answer": "ok"}')
+
+    with patch.object(litlm, "acompletion", request):
+        result = asyncio.run(litlm.acomplete("x", json=True, model="direct/openai/t",
+                                             max_tokens=50, length_retries=1))
+    assert result == {"answer": "ok"}
+    assert calls[0][0] == calls[1][0]
+    assert [tokens for _, tokens in calls] == [50, 100]

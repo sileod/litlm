@@ -220,6 +220,28 @@ answers.failures  # failures still present after the retry
 
 `resume()` updates the same list-compatible result in place. Successful answers are neither requested again nor reordered.
 
+### Retry token-limit failures
+
+For chat completions, set `length_retries=2` to restart a truncated request up to
+twice. Each retry sends the original messages with twice the previous token
+allowance. A cap can shorten the schedule. For example, this call allows 2,048,
+4,096 and finally 6,144 tokens per item.
+
+```python
+answers = litlm.complete(prompts, max_tokens=2048, length_retries=2, max_tokens_cap=6144)
+```
+
+The CLI equivalents are `--max-tokens 2048 --length-retries 2 --max-tokens-cap 6144`.
+This option defaults to zero. When enabled, a final `finish_reason="length"`
+becomes a failure even if some text was returned. Other finish reasons do not
+trigger this retry. Provider error retries (`num_retries`) are separate.
+
+Retries consume quota. Each returned completion is charged at its reported cost.
+The final result and checkpoint record carry the sum in `cost` and the allowances
+of returned completions in `token_limits`. Usage and text describe the last
+response. Only one result is emitted per item. Reruns reuse successful checkpoint
+entries. Use a fresh checkpoint for a new evaluation protocol.
+
 For the latest full provider exception:
 
 ```python

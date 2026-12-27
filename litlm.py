@@ -545,7 +545,7 @@ class BatchResult(list):
         """One-line status: counts, cost, routes, and grouped errors (cheap to print or log)."""
         failures = self.failures
         ok = len(self) - len(failures)
-        cost = sum(float(getattr(x, "cost", 0) or 0) for x in self if not getattr(x, "failed", False))
+        cost = sum(float(getattr(x, "cost", 0) or 0) for x in self)
         parts = [f"{ok}/{len(self)} ok", f"cost=${cost:.6f}"]
         used = {}
         for x in self:
@@ -807,6 +807,8 @@ async def acomplete(
     choices: Optional[Sequence[str]] = None,
     adaptive_concurrency: bool = False,
     decisions: Optional[Union[Dict[str, Any], bool]] = None,
+    length_retries: int = 0,
+    max_tokens_cap: Optional[int] = None,
     **kwargs: Any,
 ) -> Union[Text, Failure, BatchResult, Dict[str, Any], List[Any]]:
     """Complete one prompt or an ordered batch (async; ``complete`` is the sync wrapper).
@@ -822,7 +824,11 @@ async def acomplete(
         prompt_cache: Enable provider prompt caching; ``"1h"`` requests a one-hour TTL.
         cache_control: Explicit provider cache-control object.
         num_retries: Retries performed by LiteLLM for each provider request.
-        max_tokens: Maximum generated tokens per request.
+        max_tokens: Initial maximum generated tokens per request.
+        length_retries: Opt in to retrying finish_reason="length" up to this many
+            times with the original prompt, doubling max_tokens per retry. An
+            exhausted truncated answer fails, even when it contains partial text.
+        max_tokens_cap: Optional ceiling for length retries. Stop at this limit.
         timeout: Timeout in seconds for each provider attempt.
         attempt_timeout: Optional hard wall-clock bound around an entire
             provider attempt. Unlike `timeout`, this also covers providers
@@ -876,6 +882,12 @@ async def acomplete(
         up ``max_tokens``, and ``batch.resume(max_tokens=...)`` asks again.
     """
     litlm_health.load_env()
+    if type(length_retries) is not int or length_retries < 0:
+        raise ValueError("length_retries must be a nonnegative integer")
+    if length_retries and (type(max_tokens) is not int or max_tokens <= 0 or decisions is not None):
+        raise ValueError("length_retries requires chat completions and positive max_tokens")
+    if max_tokens_cap is not None and (type(max_tokens_cap) is not int or type(max_tokens) is not int or max_tokens_cap < max_tokens):
+        raise ValueError("max_tokens_cap must be an integer >= max_tokens")
     if deadline is not None and deadline <= 0:
         raise ValueError("deadline must be positive")
     if decisions is not None:
@@ -955,6 +967,10 @@ async def acomplete(
 
     call_id = len(_HISTORY)
 
+    # Per-position state survives timeouts and never modifies a sibling's allowance.
+    limits = {}
+    retry_costs = {}
+
     def _wrap_result(index, response):
         if isinstance(response, (Text, Failure)):
             result = response
@@ -969,6 +985,8 @@ async def acomplete(
                 reqs[index],
             )
             try:
+                if length_retries and result.finish_reason == "length":
+                    raise ValueError(f"truncated reply (finish_reason=length, max_tokens={limits[index][-1]})")
                 if decisions is not None:
                     result.data = response._litlm_decisions
                 elif choices is not None:
@@ -976,13 +994,16 @@ async def acomplete(
                     result = Text(str(match_choice(raw, choices)), response, call_id, reqs[index])
                     result.raw_text = raw
                 elif is_batch and not result.strip() and not result.tool_calls:
-                    raise ValueError(f"empty reply (finish_reason={result.finish_reason}, max_tokens={max_tokens}): "
+                    raise ValueError(f"empty reply (finish_reason={result.finish_reason}, max_tokens={limits.get(index, [max_tokens])[-1]}): "
                                      "reasoning may have used the whole budget")
                 elif json:
                     result.data = extract_json(str(result))
             except ValueError as error:
                 result = Failure(error, call_id, reqs[index], result.model_used)
                 _FAILURES.append(result)
+        if index in retry_costs:
+            result.cost = retry_costs[index]
+            result.token_limits = limits[index]
         if on_result is not None:
             on_result(index, result)
         return result
@@ -1013,7 +1034,9 @@ async def acomplete(
                 wait = _next[0] - now
                 if wait > 0: await asyncio.sleep(wait)
                 _next[0] = max(now, _next[0]) + _interval
-        async def _one(r):
+        async def _one(index):
+            r = reqs[index]
+            allowance, retries_left = max_tokens, length_retries
             started = time.perf_counter()
             await _throttle()
             last = None
@@ -1060,7 +1083,7 @@ async def acomplete(
                             request = acompletion(
                                 model=litellm_model, messages=r, caching=caching,
                                 # with a key pool, litlm retries itself: LiteLLM would repeat on the same key, unpaced
-                                num_retries=0 if pool else num_retries, max_tokens=max_tokens,
+                                num_retries=0 if pool else num_retries, max_tokens=allowance,
                                 timeout=timeout, **(_cache_scope(call_kwargs, m) if caching else call_kwargs),
                             )
                         res = (
@@ -1074,9 +1097,27 @@ async def acomplete(
                             except Exception: pass
                         try: res._litlm_latency_s = time.perf_counter() - started
                         except Exception: pass
-                        _record_cost(res, m)
+                        charge = _record_cost(res, m)
+                        if length_retries:
+                            limits.setdefault(index, []).append(allowance)
+                            retry_costs[index] = retry_costs.get(index, 0.0) + charge["cost"]
                         litlm_health.record(m, True, latency_s=time.perf_counter() - attempt_started, key_env=key_env)
                         if adaptive: adaptive.observe(None, generation)
+                        if (retries_left and _get(res.choices[0], "finish_reason") == "length"
+                                and (max_tokens_cap is None or allowance < max_tokens_cap)):
+                            retries_left -= 1
+                            allowance *= 2
+                            if max_tokens_cap is not None:
+                                allowance = min(allowance, max_tokens_cap)
+                            await _throttle()
+                            if pool:
+                                key_index, key = await pool.acquire()
+                                if key_index is None:
+                                    return res
+                                call_kwargs["api_key"] = key
+                                key_env = pool.names[key_index]
+                            attempt_started = time.perf_counter()
+                            continue
                         if debug:
                             print(f"litlm succeeded with model: {m}")
                         return res
@@ -1159,20 +1200,20 @@ async def acomplete(
             except Exception: pass
             raise last from None
         if adaptive:
-            async def _bounded(r):
+            async def _bounded(index):
                 await adaptive.acquire()
                 try:
-                    return await _one(r)
+                    return await _one(index)
                 finally:
                     await adaptive.release()
-            tasks = [_bounded(r) for r in reqs]
+            tasks = [_bounded(i) for i in range(len(reqs))]
         elif max_concurrency and max_concurrency > 0:
             _sem = asyncio.Semaphore(int(max_concurrency))
-            async def _bounded(r):
-                async with _sem: return await _one(r)
-            tasks = [_bounded(r) for r in reqs]
+            async def _bounded(index):
+                async with _sem: return await _one(index)
+            tasks = [_bounded(i) for i in range(len(reqs))]
         else:
-            tasks = [_one(r) for r in reqs]
+            tasks = [_one(i) for i in range(len(reqs))]
         if deadline:
             end = asyncio.get_running_loop().time() + deadline
             async def _by_deadline(task):
@@ -1219,8 +1260,7 @@ async def acomplete(
                     if result.failed:
                         failed += 1
                         errors.append(result.error)
-                    else:
-                        batch_cost += float(result.cost or 0)
+                    batch_cost += float(result.cost or 0)
                     status = f"cost=${batch_cost:.6f}"
                     if failed:
                         status += (
@@ -1266,6 +1306,8 @@ async def acomplete(
             "cache_control": cache_control,
             "num_retries": num_retries,
             "max_tokens": max_tokens,
+            "length_retries": length_retries,
+            "max_tokens_cap": max_tokens_cap,
             "timeout": timeout,
             "attempt_timeout": attempt_timeout,
             "deadline": deadline,
@@ -1320,6 +1362,8 @@ def complete(
     choices: Optional[Sequence[str]] = None,
     adaptive_concurrency: bool = False,
     decisions: Optional[Union[Dict[str, Any], bool]] = None,
+    length_retries: int = 0,
+    max_tokens_cap: Optional[int] = None,
     **kwargs: Any,
 ) -> Union[Text, Failure, BatchResult, Dict[str, Any], List[Any]]:
     args = dict(locals())
