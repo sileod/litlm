@@ -151,21 +151,23 @@ def validate_args(kwargs):
 # (albert -> nvidia_nim -> openrouter:free -> openrouter paid). Imported at top.
 
 def _normalize_reasoning(call_kwargs):
+    """Reasoning options go in extra_body: a plain effort as reasoning_effort, anything more (such as max_tokens) as the whole object."""
     reasoning = call_kwargs.pop("reasoning", None)
     effort = call_kwargs.pop("reasoning_effort", None)
-    if effort is None and isinstance(reasoning, dict):
-        effort = reasoning.get("effort")
-    if not effort:
-        return call_kwargs
-
-    extra_body = dict(call_kwargs.get("extra_body") or {})
-    extra_body.setdefault("reasoning_effort", effort)
-    call_kwargs["extra_body"] = extra_body
+    if isinstance(reasoning, dict) and set(reasoning) - {"effort"}:
+        extra = {"reasoning": {**({"effort": effort} if effort else {}), **reasoning}}
+    else:
+        effort = effort or (reasoning.get("effort") if isinstance(reasoning, dict) else reasoning if isinstance(reasoning, str) else None)
+        extra = {"reasoning_effort": effort} if effort else {}
+    if extra:
+        call_kwargs["extra_body"] = {**extra, **(call_kwargs.get("extra_body") or {})}
     return call_kwargs
 
 def _stop_reasoning(call_kwargs):
-    call_kwargs.pop("reasoning_effort", None)  # some routes take it as a parameter, others in extra_body
-    call_kwargs["extra_body"] = {**(call_kwargs.get("extra_body") or {}), "reasoning_effort": "none"}
+    for options in (call_kwargs, extra := dict(call_kwargs.get("extra_body") or {})):  # some routes take them as parameters
+        for name in ("reasoning", "reasoning_effort"):
+            options.pop(name, None)
+    call_kwargs["extra_body"] = {**extra, "reasoning_effort": "none"}
 
 def _drop_reasoning_effort(call_kwargs):
     changed = False
@@ -279,6 +281,8 @@ def _with_provider_env(model, kwargs):
         if "api_base" not in call_kwargs and "base_url" not in call_kwargs:
             call_kwargs["api_base"] = os.environ.get("INFERX_API_BASE", "https://model.inferx.net/endpoints/v1")
     elif litlm_harness.is_harness(model):
+        if isinstance(call_kwargs.get("reasoning"), dict) and set(call_kwargs["reasoning"]) - {"effort"}:
+            raise ValueError(f"{model} runs in a harness, which only takes a reasoning effort")
         call_kwargs = _normalize_reasoning(call_kwargs)  # LiteLLM refuses reasoning_effort for a custom provider
     elif model.startswith("vercel/"):
         # Vercel AI Gateway (paid, OpenAI-compatible): vercel/<creator>/<model>, never in besteffort.
@@ -541,9 +545,12 @@ class Failure(str):
         return obj
 
 class BatchResult(list):
-    """List-compatible batch output that can retry only its currently failed items."""
-    def __init__(self, values=(), resume_options=None):
+    """List-compatible batch output that can retry only its currently failed items.
+
+    ``replies`` holds the reply behind each item, with its text, cost and route, also where ``json`` made the item a plain object."""
+    def __init__(self, values=(), resume_options=None, replies=None):
         super().__init__(values)
+        self.replies = list(self if replies is None else replies)
         self._resume_options = dict(resume_options or {})
 
     @property
@@ -555,10 +562,10 @@ class BatchResult(list):
         """One-line status: counts, cost, routes, and grouped errors (cheap to print or log)."""
         failures = self.failures
         ok = len(self) - len(failures)
-        cost = sum(float(getattr(x, "cost", 0) or 0) for x in self)
+        cost = sum(float(getattr(x, "cost", 0) or 0) for x in self.replies)
         parts = [f"{ok}/{len(self)} ok", f"cost=${cost:.6f}"]
         used = {}
-        for x in self:
+        for x in self.replies:
             if not getattr(x, "failed", False) and getattr(x, "model_used", None):
                 used[x.model_used] = used.get(x.model_used, 0) + 1
         if used:
@@ -599,8 +606,9 @@ class BatchResult(list):
 
     def _apply_resume(self, plan, retried):
         failed_indexes, _, _, options = plan
-        for index, result in zip(failed_indexes, retried):
-            self[index] = result
+        for index, result, reply in zip(failed_indexes, retried, retried.replies):
+            reply.cost = (reply.cost or 0) + (getattr(self.replies[index], "cost", 0) or 0)  # the failed attempt was paid too
+            self[index], self.replies[index] = result, reply
         self._resume_options = options
         if hasattr(retried, "tuning"):
             self.tuning = retried.tuning
@@ -845,7 +853,7 @@ async def acomplete(
             as ``"Time is up. Give your final answer now."``. It gets its own
             unfinished reasoning back and answers without more reasoning, in at most
             ANSWER_TOKENS. So ``max_tokens`` becomes a thinking budget that always ends
-            in an answer. The result has ``.forced`` True, the reasoning before the
+            in an answer, or in a failure if the answer itself is cut. The result has ``.forced`` True, the reasoning before the
             cut, and the cost of both calls. A provider that hides the reasoning can only return the
             visible part, so there the model answers from less than it thought.
         budget_notes: With out_of_tokens, what to tell the model on the way, by share
@@ -1019,7 +1027,7 @@ async def acomplete(
                 reqs[index],
             )
             try:
-                if length_retries and result.finish_reason == "length":
+                if (length_retries or stages) and result.finish_reason == "length":
                     raise ValueError(f"truncated reply (finish_reason=length, max_tokens={limits[index][-1]})")
                 if decisions is not None:
                     result.data = response._litlm_decisions
@@ -1033,7 +1041,9 @@ async def acomplete(
                 elif json:
                     result.data = extract_json(str(result))
             except ValueError as error:
-                result = Failure(error, call_id, reqs[index], result.model_used)
+                paid = result
+                result = Failure(error, call_id, reqs[index], paid.model_used)
+                result.cost, result.reasoning, result.finish_reason = paid.cost or 0.0, paid.reasoning, paid.finish_reason
                 _FAILURES.append(result)
         if index in retry_costs:
             result.cost = retry_costs[index]
@@ -1379,7 +1389,7 @@ async def acomplete(
             "decisions": decisions,
             **kwargs,
         }
-        res = BatchResult(res, resume_options=resume_options)
+        res = BatchResult(res, resume_options=resume_options, replies=out)
         if adaptive:
             res.tuning = adaptive.snapshot()
     else:

@@ -3,6 +3,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 import litlm_cli
 
 
@@ -225,3 +227,16 @@ def test_length_retries_checkpoint_final_answer_only(tmp_path):
     assert limits == [8,12]
     assert json.loads(dest.read_text())["cost"] == .2
     assert json.loads(dest.read_text())["token_limits"] == [8,12]
+
+
+@pytest.mark.parametrize("before, after", [
+    (["--out-of-tokens", "Answer now."], ["--out-of-tokens", "Time is up."]),
+    ([], ["--length-retries", "1"]),
+    (["--length-retries", "1", "--max-tokens-cap", "20"], ["--length-retries", "1", "--max-tokens-cap", "30"]),
+])
+def test_a_changed_token_protocol_is_run_again(tmp_path, capsys, before, after):
+    cmd = ["query", "-m", "openrouter/x", "--max-tokens", "8", "-o", str(tmp_path / "out.jsonl")]
+    with patch.object(litlm, "acompletion", _stub(str.upper)):
+        for options in (before, before, after):
+            assert litlm_cli.main(cmd + options) == 0
+    assert [line.split("(")[1].split(")")[0] for line in capsys.readouterr().out.splitlines()] == ["0 reused", "1 reused", "0 reused"]

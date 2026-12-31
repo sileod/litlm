@@ -54,7 +54,8 @@ summary line.
 - stdout carries answers or records; progress, summaries, and errors go to stderr.
 - A batch record is `{"index", "text", "model", "cost", "usage", "reasoning",
   "failed"}`, plus `"error": {"type", "message"}` when failed, `"data"` with
-  `--json`, and `"tool_calls"` when present. Records in the `-o` file also
+  `--json`, `"tool_calls"` when present, `"truncated": true` when the reply hit its
+  token limit, and `"forced": true` when `--out-of-tokens` made the model answer. Records in the `-o` file also
   carry a `"key"`, derived from the input and prompt options, so changed inputs
   are recomputed.
 - Batch inputs: JSONL lines that are strings, message objects, or conversations

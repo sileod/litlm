@@ -62,6 +62,10 @@ def _record(result):
     }
     if getattr(result, "token_limits", None):
         data["token_limits"] = result.token_limits
+    if getattr(result, "forced", False):
+        data["forced"] = True
+    if getattr(result, "finish_reason", None) == "length":
+        data["truncated"] = True
     if failed:
         error = getattr(result, "error", None)
         if hasattr(error, "raw_response"):
@@ -212,7 +216,7 @@ def _parser():
 
 
 def _print(results, output, batch, fields=None):
-    values = list(results) if batch else [results]
+    values = list(getattr(results, "replies", results)) if batch else [results]
     records = [_record(value) for value in values]
     if batch:
         records = [{"index": i, **record} for i, record in enumerate(records)]
@@ -225,7 +229,7 @@ def _print(results, output, batch, fields=None):
         payload = shown if batch else shown[0]
         print(json.dumps(payload, ensure_ascii=False))
     elif batch:
-        for value in values:
+        for value in results:
             print(value)
     elif isinstance(results, (dict, list)):
         print(json.dumps(_jsonable(results), ensure_ascii=False))
@@ -243,6 +247,9 @@ def _key(value, args):
     spec = [value, args.template, args.choices, args.system, args.json,
             args.model, args.max_tokens, args.temperature, args.reasoning_effort, args.fallbacks,
             *([args.decisions] if args.decisions is not None else []),
+            # named, and only when used, so that older checkpoints stay valid
+            *({name: value} for name, value in (("length_retries", args.length_retries), ("max_tokens_cap", args.max_tokens_cap),
+                                                ("out_of_tokens", args.out_of_tokens)) if value),
             [param for param in args.param if param.split('=', 1)[0] not in {'api_key', 'api_key_envs'}]]
     blob = json.dumps(spec, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:12]

@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 
 import litlm
+import litlm_cli
 
 
 def _response(content):
@@ -285,6 +286,53 @@ def test_a_reply_cut_at_the_budget_ends_in_an_answer():
     assert [m["content"] for m in last["messages"]] == ["hard", "so far", "Answer now."]
     assert last["max_tokens"] == litlm.ANSWER_TOKENS and last["extra_body"]["reasoning_effort"] == "none"
     assert calls[0]["extra_body"]["reasoning_effort"] == calls[2]["extra_body"]["reasoning_effort"] == "low"
+
+
+def test_a_forced_answer_that_is_cut_is_a_failure_with_its_cost():
+    async def request(**kwargs):
+        reply = _reply("neut", "length")
+        reply._hidden_params = {"response_cost": .25}
+        reply.choices[0].message.reasoning_content = "so far"
+        return reply
+
+    with patch.object(litlm, "acompletion", request):
+        batch = litlm.complete(["x"], model="openrouter/t", max_tokens=10, out_of_tokens="Answer now.", show_progress=False)
+    assert batch[0].failed and batch[0].forced and batch[0].cost == .5 and "truncated" in str(batch[0].error)
+    record = litlm_cli._record(batch[0])
+    assert record["failed"] and record["forced"] and record["truncated"]
+
+
+@pytest.mark.parametrize("options, sent", [
+    ({"reasoning": {"max_tokens": 2000}}, {"reasoning": {"max_tokens": 2000}}),
+    ({"reasoning": {"max_tokens": 8000}, "reasoning_effort": "low"}, {"reasoning": {"effort": "low", "max_tokens": 8000}}),
+    ({"reasoning": {"effort": "high"}}, {"reasoning_effort": "high"}),
+])
+def test_reasoning_options_reach_the_provider_and_stop_for_the_forced_answer(options, sent):
+    calls = []
+
+    async def request(**kwargs):
+        calls.append(kwargs)
+        return _reply("", "length") if len(calls) == 1 else _reply("yes")
+
+    with patch.object(litlm, "acompletion", request):
+        litlm.complete("x", model="openrouter/t", max_tokens=10, out_of_tokens="Answer now.", **options)
+    assert [c["extra_body"] for c in calls] == [sent, {"reasoning_effort": "none"}]
+
+
+def test_a_json_batch_keeps_its_costs_and_routes():
+    replies = iter(['{"a": 1}', "no json", '{"a": 2}'])
+
+    async def request(**kwargs):
+        reply = _reply(next(replies))
+        reply._hidden_params = {"response_cost": .25}
+        return reply
+
+    with patch.object(litlm, "acompletion", request):
+        batch = litlm.complete(["x", "y"], model="openrouter/t", json=True, max_concurrency=1, show_progress=False)
+        assert batch[0] == {"a": 1} and batch[1].failed
+        assert [r.cost for r in batch.replies] == [.25, .25] and "cost=$0.500000" in batch.summary() and "openrouter/t" in batch.summary()
+        assert batch.resume() == [{"a": 1}, {"a": 2}]
+    assert [r.cost for r in batch.replies] == [.25, .5] and "cost=$0.750000" in batch.summary()
 
 
 def test_notes_on_the_way_share_one_budget():
