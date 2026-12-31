@@ -220,6 +220,23 @@ answers.failures  # failures still present after the retry
 
 `resume()` updates the same list-compatible result in place. Successful answers are neither requested again nor reordered.
 
+### Give a thinking budget that always ends in an answer
+
+With `out_of_tokens`, a reply that is cut at `max_tokens` is not lost. The model gets its own unfinished
+reasoning back and is told to answer, without more reasoning:
+
+```python
+answers = litlm.complete(prompts, model="openrouter/deepseek/deepseek-v4.1-flash", reasoning_effort="low",
+                         max_tokens=1000, out_of_tokens="Time is up. Give your final answer now.")
+answers[0].forced     # was it cut?
+answers[0].reasoning  # what it had thought until then
+answers[0].cost       # of both calls
+```
+
+`budget_notes={0.5: "Half of your thinking budget is used."}` also tells the model on the way how much is left:
+it is stopped there, gets the note, and goes on. Each note costs one more call. On the command line: `--out-of-tokens TEXT`.
+A provider that hides the reasoning can only hand back the visible part of the reply.
+
 ### Retry token-limit failures
 
 For chat completions, set `length_retries=2` to restart a truncated request up to

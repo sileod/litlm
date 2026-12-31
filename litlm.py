@@ -163,6 +163,10 @@ def _normalize_reasoning(call_kwargs):
     call_kwargs["extra_body"] = extra_body
     return call_kwargs
 
+def _stop_reasoning(call_kwargs):
+    call_kwargs.pop("reasoning_effort", None)  # some routes take it as a parameter, others in extra_body
+    call_kwargs["extra_body"] = {**(call_kwargs.get("extra_body") or {}), "reasoning_effort": "none"}
+
 def _drop_reasoning_effort(call_kwargs):
     changed = False
     if "reasoning_effort" in call_kwargs:
@@ -499,6 +503,14 @@ def cost_breakdown(period="day", by="model"):
     return out
 
 # --- Core Objects ---
+ANSWER_TOKENS = 256  # for the answer after a cut, see out_of_tokens
+
+
+def _reasoning(message):
+    fields = getattr(message, "provider_specific_fields", None) or {}
+    return getattr(message, "reasoning_content", None) or fields.get("reasoning_content")
+
+
 class Text(str):
     def __new__(cls, content, response, call_id, prompt):
         obj = super().__new__(cls, content)
@@ -512,9 +524,7 @@ class Text(str):
         obj.message = msg
         obj.tool_calls = list(getattr(msg, "tool_calls", None) or [])
         obj.finish_reason = getattr(choice, "finish_reason", None)
-        psf = getattr(msg, "provider_specific_fields", None) or {}
-        rc = getattr(msg, "reasoning_content", None) or psf.get("reasoning_content")
-        obj.reasoning = obj.reasoning_content = rc
+        obj.reasoning = obj.reasoning_content = _reasoning(msg)
         obj.failed = False
         obj.latency_s = getattr(response, "_litlm_latency_s", None)
         return obj
@@ -809,6 +819,8 @@ async def acomplete(
     decisions: Optional[Union[Dict[str, Any], bool]] = None,
     length_retries: int = 0,
     max_tokens_cap: Optional[int] = None,
+    out_of_tokens: Optional[str] = None,
+    budget_notes: Optional[Dict[float, str]] = None,
     **kwargs: Any,
 ) -> Union[Text, Failure, BatchResult, Dict[str, Any], List[Any]]:
     """Complete one prompt or an ordered batch (async; ``complete`` is the sync wrapper).
@@ -829,6 +841,17 @@ async def acomplete(
             times with the original prompt, doubling max_tokens per retry. An
             exhausted truncated answer fails, even when it contains partial text.
         max_tokens_cap: Optional ceiling for length retries. Stop at this limit.
+        out_of_tokens: What to tell a model whose reply was cut at max_tokens, such
+            as ``"Time is up. Give your final answer now."``. It gets its own
+            unfinished reasoning back and answers without more reasoning, in at most
+            ANSWER_TOKENS. So ``max_tokens`` becomes a thinking budget that always ends
+            in an answer. The result has ``.forced`` True, the reasoning before the
+            cut, and the cost of both calls. A provider that hides the reasoning can only return the
+            visible part, so there the model answers from less than it thought.
+        budget_notes: With out_of_tokens, what to tell the model on the way, by share
+            of max_tokens: ``{0.5: "Half of your thinking budget is used."}``. It
+            gets its reasoning so far and the note, and goes on with the rest. Each
+            note is one more call, which sends the prompt again.
         timeout: Timeout in seconds for each provider attempt.
         attempt_timeout: Optional hard wall-clock bound around an entire
             provider attempt. Unlike `timeout`, this also covers providers
@@ -888,6 +911,16 @@ async def acomplete(
         raise ValueError("length_retries requires chat completions and positive max_tokens")
     if max_tokens_cap is not None and (type(max_tokens_cap) is not int or type(max_tokens) is not int or max_tokens_cap < max_tokens):
         raise ValueError("max_tokens_cap must be an integer >= max_tokens")
+    if out_of_tokens and (length_retries or decisions is not None):
+        raise ValueError("out_of_tokens cannot be combined with length_retries or decisions")
+    if out_of_tokens and (type(max_tokens) is not int or max_tokens <= 0 or any(map(litlm_harness.is_harness, [model, *(fallbacks or [])]))):
+        raise ValueError("out_of_tokens needs a positive max_tokens and a model that obeys it, not a harness")
+    budget_notes = {float(share): note for share, note in (budget_notes or {}).items()}
+    if budget_notes and (not out_of_tokens or not all(0 < share < 1 for share in budget_notes)):
+        raise ValueError("budget_notes requires out_of_tokens and shares between 0 and 1")
+    # what is said after how many tokens, the last word included
+    stages = [*((int(max_tokens * share), note) for share, note in sorted(budget_notes.items())),
+              (max_tokens, out_of_tokens)] if out_of_tokens else []
     if deadline is not None and deadline <= 0:
         raise ValueError("deadline must be positive")
     if decisions is not None:
@@ -970,6 +1003,7 @@ async def acomplete(
     # Per-position state survives timeouts and never modifies a sibling's allowance.
     limits = {}
     retry_costs = {}
+    unfinished = {}  # position -> what was thought and said before each cut, with out_of_tokens
 
     def _wrap_result(index, response):
         if isinstance(response, (Text, Failure)):
@@ -1004,6 +1038,10 @@ async def acomplete(
         if index in retry_costs:
             result.cost = retry_costs[index]
             result.token_limits = limits[index]
+        before = unfinished.get(index, [])
+        result.forced = bool(before) and len(before) == len(stages)
+        if before:
+            result.reasoning = result.reasoning_content = "".join([*before, getattr(result, "reasoning", None) or ""])
         if on_result is not None:
             on_result(index, result)
         return result
@@ -1036,7 +1074,7 @@ async def acomplete(
                 _next[0] = max(now, _next[0]) + _interval
         async def _one(index):
             r = reqs[index]
-            allowance, retries_left = max_tokens, length_retries
+            allowance, retries_left = stages[0][0] if stages else max_tokens, length_retries
             started = time.perf_counter()
             await _throttle()
             last = None
@@ -1046,6 +1084,8 @@ async def acomplete(
                         print(f"litlm skipping batch-disabled route: {m}")
                     continue
                 call_kwargs = _with_provider_env(m, kwargs)
+                if stages and len(unfinished.get(index, [])) == len(stages):  # another model was cut before
+                    _stop_reasoning(call_kwargs)
                 if cc and m.startswith("openrouter/"): call_kwargs["cache_control"] = cc
                 litellm_model = _litellm_model(m)
                 if m.startswith("nvidia_nim/") and kwargs.get("tools"):
@@ -1098,29 +1138,40 @@ async def acomplete(
                         try: res._litlm_latency_s = time.perf_counter() - started
                         except Exception: pass
                         charge = _record_cost(res, m)
-                        if length_retries:
+                        if length_retries or out_of_tokens:
                             limits.setdefault(index, []).append(allowance)
                             retry_costs[index] = retry_costs.get(index, 0.0) + charge["cost"]
                         litlm_health.record(m, True, latency_s=time.perf_counter() - attempt_started, key_env=key_env)
                         if adaptive: adaptive.observe(None, generation)
-                        if (retries_left and _get(res.choices[0], "finish_reason") == "length"
+                        before = unfinished.setdefault(index, []) if stages else []
+                        if len(before) < len(stages) and _get(res.choices[0], "finish_reason") == "length":
+                            message, (used, note) = res.choices[0].message, stages[len(before)]
+                            before.append((_reasoning(message) or "") + (message.content or ""))
+                            r = [*r, {"role": "assistant", "content": before[-1] or "..."}, {"role": "user", "content": note}]
+                            if len(before) < len(stages):
+                                allowance = stages[len(before)][0] - used
+                            else:
+                                allowance = ANSWER_TOKENS
+                                _stop_reasoning(call_kwargs)
+                        elif (retries_left and _get(res.choices[0], "finish_reason") == "length"
                                 and (max_tokens_cap is None or allowance < max_tokens_cap)):
                             retries_left -= 1
                             allowance *= 2
                             if max_tokens_cap is not None:
                                 allowance = min(allowance, max_tokens_cap)
-                            await _throttle()
-                            if pool:
-                                key_index, key = await pool.acquire()
-                                if key_index is None:
-                                    return res
-                                call_kwargs["api_key"] = key
-                                key_env = pool.names[key_index]
-                            attempt_started = time.perf_counter()
-                            continue
-                        if debug:
-                            print(f"litlm succeeded with model: {m}")
-                        return res
+                        else:
+                            if debug:
+                                print(f"litlm succeeded with model: {m}")
+                            return res
+                        await _throttle()
+                        if pool:
+                            key_index, key = await pool.acquire()
+                            if key_index is None:
+                                return res
+                            call_kwargs["api_key"] = key
+                            key_env = pool.names[key_index]
+                        attempt_started = time.perf_counter()
+                        continue
                     except _UnsupportedParamsError as e:
                         # This is a local pre-flight error in litellm, no network request was made yet.
                         if "reasoning_effort" in str(e) and _drop_reasoning_effort(call_kwargs):
@@ -1308,6 +1359,8 @@ async def acomplete(
             "max_tokens": max_tokens,
             "length_retries": length_retries,
             "max_tokens_cap": max_tokens_cap,
+            "out_of_tokens": out_of_tokens,
+            "budget_notes": budget_notes,
             "timeout": timeout,
             "attempt_timeout": attempt_timeout,
             "deadline": deadline,
@@ -1364,6 +1417,8 @@ def complete(
     decisions: Optional[Union[Dict[str, Any], bool]] = None,
     length_retries: int = 0,
     max_tokens_cap: Optional[int] = None,
+    out_of_tokens: Optional[str] = None,
+    budget_notes: Optional[Dict[float, str]] = None,
     **kwargs: Any,
 ) -> Union[Text, Failure, BatchResult, Dict[str, Any], List[Any]]:
     args = dict(locals())

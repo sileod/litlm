@@ -187,6 +187,8 @@ def _parser():
     parser.add_argument("--length-retries", type=int, default=0,
                         help="restart truncated replies up to K times, doubling the output allowance")
     parser.add_argument("--max-tokens-cap", type=int, help="ceiling for --length-retries")
+    parser.add_argument("--out-of-tokens", metavar="TEXT",
+                        help="tell a model that is cut at --max-tokens this, with its reasoning so far, to get an answer")
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument("--attempt-timeout", type=float)
     parser.add_argument("--deadline", type=float,
@@ -363,6 +365,7 @@ def main(argv=None):
         max_tokens=args.max_tokens,
         length_retries=args.length_retries,
         max_tokens_cap=args.max_tokens_cap,
+        out_of_tokens=args.out_of_tokens,
         timeout=args.timeout,
         attempt_timeout=args.attempt_timeout,
         deadline=args.deadline,

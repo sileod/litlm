@@ -265,6 +265,71 @@ def test_length_retries_isolate_items_and_bill_attempts(monkeypatch):
     assert len(litlm._COSTS) == 4
 
 
+def test_a_reply_cut_at_the_budget_ends_in_an_answer():
+    calls = []
+
+    async def request(**kwargs):
+        calls.append(kwargs)
+        cut = kwargs["messages"][0]["content"] == "hard" and len(kwargs["messages"]) == 1
+        reply = _reply("", "length") if cut else _reply("neutral")
+        reply.choices[0].message.reasoning_content = "so far" if cut else None
+        reply._hidden_params["response_cost"] = 0.25
+        return reply
+
+    with patch.object(litlm, "acompletion", request):
+        hard, easy = litlm.complete(["hard", "easy"], model="openrouter/t", max_tokens=10, reasoning_effort="low",
+                                    out_of_tokens="Answer now.", max_concurrency=1, show_progress=False)
+    assert (hard, hard.forced, hard.reasoning, hard.cost) == ("neutral", True, "so far", .5)
+    assert (easy, easy.forced, easy.cost) == ("neutral", False, .25)
+    last = calls[1]
+    assert [m["content"] for m in last["messages"]] == ["hard", "so far", "Answer now."]
+    assert last["max_tokens"] == litlm.ANSWER_TOKENS and last["extra_body"]["reasoning_effort"] == "none"
+    assert calls[0]["extra_body"]["reasoning_effort"] == calls[2]["extra_body"]["reasoning_effort"] == "low"
+
+
+def test_notes_on_the_way_share_one_budget():
+    calls = []
+
+    async def request(**kwargs):
+        calls.append(kwargs)
+        n = len(kwargs["messages"]) // 2
+        stops = 1 if kwargs["messages"][0]["content"] == "easy" else 2
+        reply = _reply("done") if n == stops else _reply("", "length")
+        reply.choices[0].message.reasoning_content = f"part {n};" if n < 2 else None
+        return reply
+
+    with patch.object(litlm, "acompletion", request):
+        hard, easy = litlm.complete(["hard", "easy"], model="openrouter/t", max_tokens=100, reasoning_effort="low", max_concurrency=1,
+                                    out_of_tokens="Answer now.", budget_notes={.3: "30% used."}, show_progress=False)
+        with pytest.raises(ValueError, match="budget_notes"):
+            litlm.complete("x", budget_notes={.5: "half"})
+    assert (hard, hard.forced, hard.reasoning) == ("done", True, "part 0;part 1;")
+    assert (easy, easy.forced, easy.reasoning) == ("done", False, "part 0;part 1;")       # it finished after the note
+    assert [c["max_tokens"] for c in calls] == [30, 70, litlm.ANSWER_TOKENS, 30, 70]
+    assert [m["content"] for m in calls[2]["messages"]] == ["hard", "part 0;", "30% used.", "part 1;", "Answer now."]
+    assert [c["extra_body"]["reasoning_effort"] for c in calls[:3]] == ["low", "low", "none"]
+
+
+def test_a_second_model_answers_for_one_that_was_cut():
+    calls = []
+
+    async def request(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 2:
+            raise RuntimeError("down")
+        reply = _reply("", "length") if len(calls) == 1 else _reply("neutral")
+        reply.choices[0].message.reasoning_content = "so far" if len(calls) == 1 else None
+        return reply
+
+    with patch.object(litlm, "acompletion", request):
+        reply = litlm.complete("x", model="openrouter/a", fallbacks=["openrouter/a", "openrouter/b"], max_tokens=10,
+                               reasoning_effort="low", num_retries=0, out_of_tokens="Answer now.")
+    assert reply == "neutral" and reply.forced and reply.reasoning == "so far"
+    assert calls[2]["extra_body"]["reasoning_effort"] == "none" and calls[2]["max_tokens"] == litlm.ANSWER_TOKENS
+    with pytest.raises(ValueError, match="harness"):
+        litlm.complete("x", model="vibe/glm-5-3", out_of_tokens="Answer now.")
+
+
 def test_exhausted_length_failure_and_resume():
     limits = []
 
